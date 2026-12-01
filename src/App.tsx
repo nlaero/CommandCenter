@@ -29,6 +29,7 @@ import {
   setActiveBoard,
   setEditMode,
 } from "./lib/api";
+import { ensureWebUnlock, isPiWebBuild } from "./lib/webUnlock";
 import { UpdatesProvider, useUpdates } from "./components/UpdatesPanel";
 import { SourceRefreshProvider } from "./lib/sourceRefresh";
 import type { AppState, AuthSession, ConfigPaths, GridItem } from "./types";
@@ -191,8 +192,7 @@ function AppShell() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === ",") {
         e.preventDefault();
-        setSettingsTab(undefined);
-        setSettingsOpen(true);
+        void openSettings();
       }
     }
     window.addEventListener("keydown", onKey);
@@ -234,9 +234,20 @@ function AppShell() {
 
   const toggleEdit = useCallback(async () => {
     if (!state) return;
+    if (!state.editMode) {
+      const ok = await ensureWebUnlock("Changing the view layout needs the admin password.");
+      if (!ok) return;
+    }
     const next = await setEditMode(!state.editMode);
     setState(next);
   }, [state]);
+
+  const openSettings = useCallback(async (tab?: SettingsTab) => {
+    const ok = await ensureWebUnlock("Settings need the admin password.");
+    if (!ok) return;
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
 
   const onLayoutChange = useCallback(
     (items: GridItem[]) => {
@@ -319,9 +330,13 @@ function AppShell() {
               void setActiveBoard(id).then(setState);
             }}
             onCreate={() => {
-              const title = window.prompt("New board name", "Ops");
-              if (!title?.trim()) return;
-              void createBoard(title.trim()).then(setState);
+              void (async () => {
+                const ok = await ensureWebUnlock("Creating a board needs the admin password.");
+                if (!ok) return;
+                const title = window.prompt("New board name", "Ops");
+                if (!title?.trim()) return;
+                void createBoard(title.trim()).then(setState);
+              })();
             }}
           />
           <div className="chrome-spacer" />
@@ -332,7 +347,7 @@ function AppShell() {
             </div>
           ) : null}
           <div className="chrome-meta" title={paths.root}>
-            {paths.overrideActive ? "portable · " : ""}
+            {isPiWebBuild() ? "pi-web · " : paths.overrideActive ? "portable · " : ""}
             {paths.root}
           </div>
           <button
@@ -348,10 +363,7 @@ function AppShell() {
             <button
               type="button"
               className="btn active"
-              onClick={() => {
-                setSettingsTab("television");
-                setSettingsOpen(true);
-              }}
+              onClick={() => void openSettings("television")}
               title={
                 castSession.split && castSession.split.length > 1
                   ? castSession.split
@@ -367,10 +379,7 @@ function AppShell() {
             <button
               type="button"
               className="btn active"
-              onClick={() => {
-                setSettingsTab("display");
-                setSettingsOpen(true);
-              }}
+              onClick={() => void openSettings("display")}
               title="The board is split across these screens. Setup stays on this computer."
             >
               Across screens
@@ -387,10 +396,7 @@ function AppShell() {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => {
-              setSettingsTab(undefined);
-              setSettingsOpen(true);
-            }}
+            onClick={() => void openSettings()}
             title="Settings (Ctrl/Cmd+,)"
           >
             Settings
@@ -434,8 +440,7 @@ function AppShell() {
                 gridCols={gridCols}
                 wallEditing={Boolean(wall && state.editMode)}
                 onOpenSettings={() => {
-                  setSettingsTab(undefined);
-                  setSettingsOpen(true);
+                  void openSettings();
                 }}
                 onLayoutChange={onLayoutChange}
               />

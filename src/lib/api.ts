@@ -8,6 +8,7 @@ import { isWatchType } from "./watchTypes";
 import { fetchNewsInBrowser } from "./news";
 import { fetchSpaceInBrowser } from "./spaceWeather";
 import { fetchUsgsInBrowser } from "./usgs";
+import { isPiWebBuild, unlockAuthHeaders } from "./webUnlock";
 import { xClientIdError } from "./xFollow";
 import type {
   AppState,
@@ -88,14 +89,55 @@ export function writeBrowserState(state: AppState): void {
 }
 
 function queuePublish(state: AppState): void {
+  queueSharedBoard(state);
   if (!state.auth?.enabled || isTauri()) return;
   void import("./sync")
     .then((mod) => mod.publishBoard(withAuth(state)))
     .catch(() => undefined);
 }
 
+async function fetchSharedBoard(): Promise<AppState | null> {
+  if (!isPiWebBuild()) return null;
+  try {
+    const res = await fetch("/api/board", { cache: "no-store", headers: { accept: "application/json" } });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { state?: AppState };
+    return body.state ? withAuth({ ...body.state, editMode: false }) : null;
+  } catch {
+    return null;
+  }
+}
+
+function queueSharedBoard(state: AppState): void {
+  if (!isPiWebBuild() || isTauri()) return;
+  const headers = unlockAuthHeaders();
+  if (!headers.authorization) return;
+  void fetch("/api/board", {
+    method: "PUT",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+      ...headers,
+    },
+    body: JSON.stringify({ state: withAuth({ ...state, editMode: false }) }),
+  }).catch(() => undefined);
+}
+
 export async function loadAppState(): Promise<LoadResult> {
   if (!isTauri()) {
+    const shared = await fetchSharedBoard();
+    if (shared) {
+      writeBrowser(shared);
+      return {
+        state: shared,
+        paths: {
+          ...defaultPaths(),
+          root: "(pi shared board)",
+          configFile: "/api/board",
+        },
+        created: false,
+      };
+    }
     const existing = localStorage.getItem(BROWSER_KEY);
     const state = existing ? readBrowser() : defaultState();
     if (!existing) writeBrowser(state);
@@ -113,6 +155,7 @@ export async function getConfigPaths(): Promise<ConfigPaths> {
 export async function saveAppState(state: AppState): Promise<ConfigPaths> {
   if (!isTauri()) {
     writeBrowser(state);
+    queuePublish(state);
     return defaultPaths();
   }
   return invoke<ConfigPaths>("save_app_state", { state });
