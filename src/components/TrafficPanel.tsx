@@ -2,14 +2,26 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { useAlerts } from "../lib/alerts";
 import { trafficEventsToBoardAlerts } from "../lib/boardAlerts";
 import { fetchSourcePayload } from "../lib/api";
+import { readCoords } from "../lib/location";
 import {
   arrivingCameraAlert,
   project,
   TRAFFIC_STILL_REFRESH_MS,
+  trafficRadius,
   unproject,
   zoomToFit,
   type CameraAlertWatch,
 } from "../lib/traffic";
+import {
+  FLOW_COLORS,
+  FLOW_REFRESH_MS,
+  fetchTrafficFlow,
+  flowSpeedColor,
+  flowStrokeWidth,
+  roadsFromFlow,
+  type FlowSegment,
+  type FlowStatus,
+} from "../lib/tomtomFlow";
 import type { SourceConfig, SourcePayload, TrafficBounds, TrafficCamera, TrafficEvent, TrafficKind } from "../types";
 import { TrafficStill } from "./TrafficStill";
 
@@ -66,6 +78,13 @@ function severityClass(severity: TrafficEvent["severity"]): string {
   return "sev-info";
 }
 
+type FlowView = {
+  place: string;
+  status: FlowStatus;
+  detail?: string;
+  segments: FlowSegment[];
+};
+
 function kindLabel(kind: TrafficKind): string {
   if (kind === "closure") return "closed";
   if (kind === "roadwork") return "work";
@@ -87,6 +106,10 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
   const alertWatch = useRef<CameraAlertWatch>({ primed: false, seen: new Set() });
   const listRef = useRef<HTMLDivElement>(null);
   const { publishSourceAlerts, clearSourceAlerts } = useAlerts();
+  const place = readCoords(source.params);
+  const radiusMi = trafficRadius(source.params.radiusMi);
+  const flowPlace = place ? `${place.lat.toFixed(3)},${place.lon.toFixed(3)},${radiusMi}` : "";
+  const [flow, setFlow] = useState<FlowView>({ place: "", status: "live", segments: [] });
 
   const traffic = payload?.traffic;
   const events = traffic?.events ?? [];
@@ -159,6 +182,48 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
     // Settings save remounts the panel and bumps configRevision.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceId, source.refresh, source.type, JSON.stringify(source.params), configRevision]);
+
+  useEffect(() => {
+    if (!place) {
+      setFlow({
+        place: "",
+        status: "error",
+        detail: "Confirm a location before traffic flow can load.",
+        segments: [],
+      });
+      return;
+    }
+    const here = flowPlace;
+    const lat = place.lat;
+    const lon = place.lon;
+    let cancelled = false;
+    setFlow((prev) => (prev.place === here ? prev : { place: here, status: "live", segments: [] }));
+
+    async function loadFlow() {
+      const body = await fetchTrafficFlow({ lat, lon, radiusMi });
+      if (cancelled) return;
+      const decoded = roadsFromFlow(body, lat, lon, radiusMi);
+      setFlow((prev) => {
+        const samePlace = prev.place === here;
+        const keep = body.status !== "needs-key" && samePlace ? prev.segments : [];
+        return {
+          place: here,
+          status: body.status,
+          detail: body.detail,
+          segments: decoded.length ? decoded : keep,
+        };
+      });
+    }
+
+    void loadFlow();
+    const timer = window.setInterval(() => void loadFlow(), FLOW_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // The place key is the confirmed point and the saved distance. Pan and zoom do not refresh flow.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowPlace, radiusMi, configRevision]);
 
   const travelCount = events.filter((event) => event.affectsTravel).length;
   const partials = (traffic?.feeds ?? []).filter((feed) => feed.status === "live" && feed.detail);
@@ -297,6 +362,7 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
             <TrafficMap
               bounds={traffic.bounds}
               radiusMi={traffic.radiusMi}
+              flow={flow}
               home={{ lat: traffic.lat, lon: traffic.lon, label: traffic.label }}
               events={listMode === "roads" ? events : []}
               cameras={showCameras ? cameras : []}
@@ -318,7 +384,9 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
               onCloseCamera={() => setOpenCameraId(null)}
             />
           ) : (
-            <div className="quake-map" aria-label="Traffic map" />
+            <div className="quake-map" aria-label="Traffic map">
+              <FlowFoot flow={flow} />
+            </div>
           )}
         </div>
       </div>
@@ -342,6 +410,7 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
 function TrafficMap({
   bounds,
   radiusMi,
+  flow,
   home,
   events,
   cameras,
@@ -356,6 +425,7 @@ function TrafficMap({
 }: {
   bounds: TrafficBounds;
   radiusMi: number;
+  flow: FlowView;
   home: { lat: number; lon: number; label?: string };
   events: TrafficEvent[];
   cameras: TrafficCamera[];
@@ -471,6 +541,27 @@ function TrafficMap({
           />
         </Fragment>
       ))}
+      <svg className="traffic-flow" aria-hidden>
+        {flow.segments.map((segment, index) => {
+          const d = segment.points
+            .map((point, pointIndex) => {
+              const px = project(point.lat, point.lon, zoom);
+              return `${pointIndex === 0 ? "M" : "L"}${px.x - left} ${px.y - top}`;
+            })
+            .join(" ");
+          return (
+            <path
+              key={`${index}-${segment.points.length}`}
+              d={d}
+              fill="none"
+              stroke={flowSpeedColor(segment.level, segment.closed)}
+              strokeWidth={flowStrokeWidth(segment.roadType)}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          );
+        })}
+      </svg>
       <svg className="traffic-ring" aria-hidden>
         <ellipse cx={ring.cx} cy={ring.cy} rx={ring.rx} ry={ring.ry} />
       </svg>
@@ -546,9 +637,29 @@ function TrafficMap({
           Region
         </button>
       </div>
+      <FlowFoot flow={flow} />
       <div className="quake-map-attrib">
-        Esri, TomTom, Garmin, FAO, NOAA, USGS, © OpenStreetMap · z{zoom}
+        Esri, TomTom, Garmin, FAO, NOAA, USGS, © OpenStreetMap
+        {flow.segments.length ? " · TomTom traffic flow" : ""} · z{zoom}
       </div>
+    </div>
+  );
+}
+
+function FlowFoot({ flow }: { flow: FlowView }) {
+  if (!flow.detail && flow.segments.length === 0) return null;
+  return (
+    <div className="traffic-flow-foot">
+      {flow.detail ? <p className="traffic-flow-note">{flow.detail}</p> : null}
+      {flow.segments.length ? (
+        <div className="traffic-flow-legend" aria-label="Road speed">
+          <span><i style={{ background: FLOW_COLORS.free }} /> Free</span>
+          <span><i style={{ background: FLOW_COLORS.slow }} /> Slow</span>
+          <span><i style={{ background: FLOW_COLORS.heavy }} /> Heavy</span>
+          <span><i style={{ background: FLOW_COLORS.jammed }} /> Jammed</span>
+          <span><i style={{ background: FLOW_COLORS.stopped }} /> Stopped</span>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,10 +1,13 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import process from "node:process";
 import { captionFailureText, transcribeClip } from "./scripts/local-captions.mjs";
 import { cctvStillHeaders, isCctvStillRequest } from "./deploy/pi-web/cctv-still.mjs";
 import { penndotAccountConfigured, penndotEventUrl } from "./deploy/pi-web/penndot-proxy.mjs";
+import { loadTrafficFlow } from "./deploy/pi-web/tomtom-flow-server.mjs";
 import { isAllowedNewsUrl, NEWS_USER_AGENT } from "./src/lib/news.ts";
 
 const host = process.env.TAURI_DEV_HOST;
@@ -53,6 +56,24 @@ function browserProxy(): Plugin {
           res.setHeader("content-type", "application/json");
           res.setHeader("cache-control", "no-store");
           res.end(JSON.stringify({ configured: penndotAccountConfigured() }));
+          return;
+        }
+        if (url.startsWith("/api/traffic-flow")) {
+          const parsed = new URL(url, "http://127.0.0.1");
+          const tomtomKey = (process.env.CC_TOMTOM_KEY || "").trim();
+          const flow = await loadTrafficFlow({
+            lat: parsed.searchParams.get("lat"),
+            lon: parsed.searchParams.get("lon"),
+            radiusMi: parsed.searchParams.get("radiusMi"),
+            dataDir: path.join(os.tmpdir(), "command-center-tomtom-flow"),
+            // Browser dev keeps the board in localStorage. With a key set, allow no
+            // places here so this process cannot spend it for arbitrary coordinates.
+            ...(tomtomKey ? { allowedPlaces: [] } : {}),
+          });
+          res.statusCode = flow.statusCode;
+          res.setHeader("content-type", "application/json");
+          res.setHeader("cache-control", "no-store");
+          res.end(JSON.stringify(flow.body));
           return;
         }
         const match = Object.entries(routes).find(([prefix]) => url.startsWith(prefix));

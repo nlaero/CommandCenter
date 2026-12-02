@@ -8,6 +8,7 @@ pub mod news;
 pub mod quake;
 pub mod sheet;
 pub mod space;
+pub mod tomtom;
 pub mod traffic;
 pub mod watch;
 pub mod weather;

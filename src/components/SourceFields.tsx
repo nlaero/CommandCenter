@@ -2,6 +2,7 @@ import { booleanFieldChecked } from "../lib/formFields";
 import { applyBroadcastifyPreset, PENN_HILLS_FEED } from "../lib/broadcastifyPreset";
 import { isPenndotLoginField } from "../lib/penndotAccount";
 import { fillTransitUrls } from "../lib/sourceDraft";
+import { isPiWebBuild } from "../lib/webUnlock";
 import type { AdapterDefinition, AdapterField } from "../types";
 import { LocalAudioField } from "./LocalAudioField";
 import { LocationField } from "./LocationField";
@@ -101,6 +102,7 @@ export function SourceFields({
     <div className="form-grid">
       {adapter.fields.map((field) => {
         if (concealPenndotLogin && isPenndotLoginField(field.key)) return null;
+        if (isPiWebBuild() && field.key === "secret:tomtom.key") return null;
         if (field.kind === "weatherMaps") {
           return (
             <div className="field" key={field.key}>

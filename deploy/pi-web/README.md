@@ -41,7 +41,9 @@ VITE_PI_WEB=true npm run build
 
 ```bash
 # example: copy to Pi
-rsync -a --delete dist/ deploy/pi-web/server.mjs deploy/pi-web/penndot-proxy.mjs deploy/pi-web/command-center-web.service \
+rsync -a --delete dist/ deploy/pi-web/server.mjs deploy/pi-web/penndot-proxy.mjs \
+  deploy/pi-web/tomtom-flow.mjs deploy/pi-web/tomtom-flow-server.mjs \
+  deploy/pi-web/command-center-web.service \
   nlaero@10.0.0.85:/tmp/cc-web-stage/
 # on Pi: install into /opt/command-center-web and restart unit (see below)
 ```
@@ -68,7 +70,15 @@ sudo chmod 600 /etc/command-center-web.env
 # the account only to /liveEvents, /plannedEvents, and /winterConditions
 # on eventsdata.dot.pa.gov. Public 511PA camera stills do not use it.
 
-# place dist/, server.mjs, and penndot-proxy.mjs under /opt/command-center-web/
+# TomTom road speed, optional. Put the name in that same env file.
+# Leave the value unset in git:
+#   CC_TOMTOM_KEY
+# The server reads it for /api/traffic-flow. The browser never sends a key.
+# A request is sent only when that lat/lon and distance match a traffic panel
+# already saved on the board. Any other place is refused and is not counted.
+# Do not set Environment=CC_TOMTOM_KEY in the systemd unit.
+
+# place dist/, server.mjs, penndot-proxy.mjs, tomtom-flow.mjs, and tomtom-flow-server.mjs under /opt/command-center-web/
 sudo cp deploy/pi-web/command-center-web.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now command-center-web

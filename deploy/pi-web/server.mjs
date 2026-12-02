@@ -11,6 +11,7 @@
  *   CC_WEB_DATA_DIR      board JSON dir (default: ./data next to this file)
  *   CC_PENNDOT_USERNAME  PennDOT event-feed username (optional; value stays out of git)
  *   CC_PENNDOT_PASSWORD  PennDOT event-feed password (optional; value stays out of git)
+ *   CC_TOMTOM_KEY        TomTom traffic-flow key (optional; value stays out of git)
  */
 import http from "node:http";
 import fs from "node:fs";
@@ -20,6 +21,8 @@ import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cctvStillHeaders, isCctvStillRequest } from "./cctv-still.mjs";
 import { penndotAccountConfigured, penndotEventUrl } from "./penndot-proxy.mjs";
+import { savedFlowPlaceKeys } from "./tomtom-flow.mjs";
+import { loadTrafficFlow } from "./tomtom-flow-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(process.env.CC_WEB_ROOT || path.join(__dirname, "../../dist"));
@@ -355,6 +358,18 @@ async function proxyMedia(req, res, url) {
   res.end(Buffer.concat(chunks));
 }
 
+/** Traffic places on the saved board. Unreadable board allows nothing, so a bad file cannot spend the key. */
+async function boardFlowPlaces() {
+  try {
+    const raw = await fsp.readFile(BOARD_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    const state = parsed?.state && typeof parsed.state === "object" ? parsed.state : parsed;
+    return savedFlowPlaceKeys(state);
+  } catch {
+    return [];
+  }
+}
+
 async function ensureDataDir() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
   if (!fs.existsSync(BOARD_FILE)) {
@@ -459,6 +474,18 @@ async function handler(req, res) {
     }
     if (url.startsWith("/api/penndot")) {
       json(res, 200, { configured: penndotAccountConfigured() });
+      return;
+    }
+    if (url.startsWith("/api/traffic-flow")) {
+      const parsed = new URL(url, "http://127.0.0.1");
+      const flow = await loadTrafficFlow({
+        lat: parsed.searchParams.get("lat"),
+        lon: parsed.searchParams.get("lon"),
+        radiusMi: parsed.searchParams.get("radiusMi"),
+        dataDir: DATA_DIR,
+        allowedPlaces: await boardFlowPlaces(),
+      });
+      json(res, flow.statusCode, flow.body);
       return;
     }
     if (url.startsWith("/proxy/media")) {

@@ -48,6 +48,7 @@ pub fn run() {
             commands::upsert_source,
             commands::store_secrets,
             commands::fetch_source_payload,
+            commands::traffic_flow,
             commands::x_account,
             commands::x_begin_sign_in,
             commands::x_poll_sign_in,
