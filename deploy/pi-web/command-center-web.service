@@ -1,0 +1,23 @@
+[Unit]
+Description=Command Center Pi web (Vite build + proxies)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nlaero
+Group=nlaero
+WorkingDirectory=/opt/command-center-web
+Environment=NODE_ENV=production
+Environment=CC_WEB_ROOT=/opt/command-center-web/dist
+Environment=CC_WEB_DATA_DIR=/opt/command-center-web/data
+Environment=CC_WEB_HOST=127.0.0.1
+Environment=CC_WEB_PORT=5850
+EnvironmentFile=-/etc/command-center-web.env
+ExecStart=/usr/bin/node /opt/command-center-web/server.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

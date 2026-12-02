@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:pi-web": "tsc && vite build --mode pi-web",
+    "pi-web:serve": "node deploy/pi-web/server.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",

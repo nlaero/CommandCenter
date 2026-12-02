@@ -3770,3 +3770,78 @@ label.btn {
 .news-panel .incident-detail {
   overflow: auto;
 }
+
+/* Pi-web admin unlock: masked password field (not window.prompt) */
+.web-unlock-root {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.web-unlock-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 10, 12, 0.72);
+}
+
+.web-unlock-card {
+  position: relative;
+  z-index: 1;
+  width: min(420px, 100%);
+  padding: 20px;
+  background: var(--cc-surface);
+  border: 1px solid var(--cc-border-strong);
+  border-radius: 8px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  display: grid;
+  gap: 12px;
+}
+
+.web-unlock-card h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.web-unlock-reason {
+  margin: 0;
+  color: var(--cc-text-muted);
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+
+.web-unlock-field {
+  display: grid;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+
+.web-unlock-field input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--cc-border-strong);
+  background: var(--cc-bg, #0b0e12);
+  color: var(--cc-text, #e8eef5);
+  font: inherit;
+}
+
+.web-unlock-field input:focus {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 1px;
+}
+
+.web-unlock-error {
+  margin: 0;
+  color: #ff8e8e;
+  font-size: 0.82rem;
+}
+
+.web-unlock-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
