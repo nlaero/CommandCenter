@@ -12,13 +12,12 @@ import {
   decodeFlowTile,
   flowBudget,
   flowPlaceKey,
-  FLOW_LOCAL_ZOOM,
   FLOW_ROAD_TYPES,
+  FLOW_TILE_CAP,
   flowRequestUrl,
   flowSpeedColor,
   flowTileId,
   flowTilesFor,
-  localFlowTiles,
   savedFlowPlaceKeys,
   segmentsInRadius,
   tilesCovering,
@@ -29,32 +28,34 @@ assert.equal(FLOW_LIMIT, 2400);
 
 const penn = { lat: 40.475, lon: -79.835 };
 const region = flowTilesFor(penn.lat, penn.lon, 80);
-const regionWide = region.filter((tile) => tile.z === region[0].z);
-const regionLocal = region.filter((tile) => tile.z === FLOW_LOCAL_ZOOM);
-assert.deepEqual(regionWide, tilesCovering(penn.lat, penn.lon, 80, regionWide[0].z));
-assert.ok(regionWide.length >= 1 && regionWide.length <= 4);
-assert.ok(regionLocal.length >= 1 && regionLocal.length <= 4);
-assert.ok(regionLocal[0].z > regionWide[0].z);
-assert.deepEqual(regionLocal, localFlowTiles(penn.lat, penn.lon));
-assert.ok(region.every((tile) => tile.z >= 5));
+assert.deepEqual(region, [
+  { z: 7, x: 35, y: 48 },
+  { z: 7, x: 35, y: 47 },
+]);
+assert.equal(region.length, FLOW_TILE_CAP);
+assert.ok(region.every((tile) => tile.z >= 5 && tile.z < 12));
 const local = flowTilesFor(penn.lat, penn.lon, 5);
-const localWide = local.filter((tile) => tile.z === local[0].z);
-assert.ok(localWide.length >= 1 && localWide.length <= 4);
+assert.deepEqual(local, [
+  { z: 9, x: 142, y: 192 },
+  { z: 9, x: 142, y: 193 },
+]);
+assert.ok(local.every((tile) => tile.z < 12));
 assert.ok(local[0].z > region[0].z);
-assert.ok(local.some((tile) => tile.z === FLOW_LOCAL_ZOOM));
 const wide = flowTilesFor(penn.lat, penn.lon, 200);
-const wideCover = wide.filter((tile) => tile.z === wide[0].z);
-assert.ok(wideCover.length >= 1 && wideCover.length <= 4);
-assert.ok(wide.every((tile) => tile.z >= 5));
-assert.ok(wide.some((tile) => tile.z === FLOW_LOCAL_ZOOM));
+assert.deepEqual(wide, [
+  { z: 6, x: 17, y: 24 },
+  { z: 6, x: 17, y: 23 },
+]);
+assert.ok(wide.every((tile) => tile.z >= 5 && tile.z < 12));
+assert.deepEqual(tilesCovering(penn.lat, penn.lon, 5, 9), local);
 
 const url = flowRequestUrl(region[0], "unit-test-key");
 assert.match(url, new RegExp(`/traffic/map/4/tile/flow/relative/${region[0].z}/${region[0].x}/${region[0].y}\\.pbf`));
 assert.equal((url.match(/\/tile\/flow\//g) ?? []).length, 1);
 assert.equal(new URL(url.split("&roadTypes=")[0]).searchParams.get("key"), "unit-test-key");
+assert.equal(FLOW_ROAD_TYPES, "[0,1,2,3]");
 assert.ok(url.endsWith(`&roadTypes=${FLOW_ROAD_TYPES}`));
-assert.ok(FLOW_ROAD_TYPES.includes("6"));
-assert.ok(FLOW_ROAD_TYPES.includes("7"));
+assert.equal(url.includes("roadTypes=[0,1,2,3,4"), false);
 
 assert.equal(flowSpeedColor(0.9, false), FLOW_COLORS.free);
 assert.equal(flowSpeedColor(1, false), FLOW_COLORS.free);

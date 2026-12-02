@@ -1,10 +1,10 @@
 //! TomTom road speed for the traffic map.
 //!
-//! Each refresh makes one relative-flow request. The saved distance is covered
-//! by at most four of those responses, plus at most four closer tiles so local
-//! roads are in the picture. Those are fetched one per minute, not by a map
-//! tile grid. The key is the OS keyring entry `tomtom.key`. The only stop is
-//! 2400 calls in a rolling 24 hours. There is no overnight pause.
+//! Each refresh makes one relative-flow request. The saved place is colored by
+//! one or two of those responses, fetched one per minute, not by a map tile
+//! grid and not by extra local tiles. The key is the OS keyring entry
+//! `tomtom.key`. The only stop is 2400 calls in a rolling 24 hours. There is
+//! no overnight pause.
 //!
 //! Tile selection stays aligned with `deploy/pi-web/tomtom-flow.mjs`.
 
@@ -24,9 +24,9 @@ const FLOW_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const FLOW_REUSE_MS: i64 = 55 * 1000;
 const FLOW_MIN_ZOOM: u32 = 5;
 const FLOW_MAX_ZOOM: u32 = 12;
-const FLOW_LOCAL_ZOOM: u32 = 12;
-const FLOW_TILE_CAP: usize = 4;
-const FLOW_ROAD_TYPES: &str = "[0,1,2,3,4,5,6,7]";
+const FLOW_TILE_CAP: usize = 2;
+/// Motorway, international road, major road, and secondary road.
+const FLOW_ROAD_TYPES: &str = "[0,1,2,3]";
 const MAX_BYTES: usize = 8_000_000;
 const TILE: f64 = 256.0;
 const MAX_LAT: f64 = 85.05112878;
@@ -419,56 +419,71 @@ fn tile_index(lat: f64, lon: f64, zoom: u32) -> (u32, u32) {
     (tx as u32, ty as u32)
 }
 
-fn local_flow_tiles(lat: f64, lon: f64, zoom: u32) -> Vec<FlowTileId> {
-    let (cx, cy) = tile_index(lat, lon, zoom);
-    let (px, py) = project(lat, lon, zoom);
-    let frac_x = px / TILE - f64::from(cx);
-    let frac_y = py / TILE - f64::from(cy);
-    let dx: i32 = if frac_x >= 0.5 { 1 } else { -1 };
-    let dy: i32 = if frac_y >= 0.5 { 1 } else { -1 };
-    let n = 2i32.pow(zoom);
-    let mut tiles = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for ox in [0, dx] {
-        for oy in [0, dy] {
-            let mut x = cx as i32 + ox;
-            let y = cy as i32 + oy;
-            if y < 0 || y >= n {
-                continue;
-            }
-            x = ((x % n) + n) % n;
-            let tile = FlowTileId { z: zoom, x: x as u32, y: y as u32 };
-            if seen.insert(tile.key()) {
-                tiles.push(tile);
-            }
-        }
+fn wrap_lon(lon: f64) -> f64 {
+    let mut shifted = (lon + 180.0) % 360.0;
+    if shifted < 0.0 {
+        shifted += 360.0;
     }
-    tiles
+    shifted - 180.0
 }
 
+fn unproject(x: f64, y: f64, zoom: u32) -> (f64, f64) {
+    let scale = TILE * 2f64.powi(zoom as i32);
+    let lon = wrap_lon((x / scale) * 360.0 - 180.0);
+    let n = std::f64::consts::PI - (2.0 * std::f64::consts::PI * y) / scale;
+    let lat = n.sinh().atan().to_degrees();
+    (clamp_lat(lat), lon)
+}
+
+/// South, west, north, east.
+fn tile_bounds(tile: FlowTileId) -> (f64, f64, f64, f64) {
+    let (north, west) = unproject(f64::from(tile.x) * TILE, f64::from(tile.y) * TILE, tile.z);
+    let (south, east) = unproject(f64::from(tile.x + 1) * TILE, f64::from(tile.y + 1) * TILE, tile.z);
+    (south, west, north, east)
+}
+
+fn coverage(bounds: (f64, f64, f64, f64), tile: FlowTileId) -> f64 {
+    let (box_south, box_west, box_north, box_east) = tile_bounds(tile);
+    let south = bounds.0.max(box_south);
+    let north = bounds.2.min(box_north);
+    let west = bounds.1.max(box_west);
+    let east = bounds.3.min(box_east);
+    if south >= north || west >= east {
+        return 0.0;
+    }
+    let mid = ((south + north) / 2.0).to_radians();
+    (north - south) * (east - west) * mid.cos()
+}
+
+/// One or two tiles that color the saved place.
+/// The most detailed zoom that fits in that budget wins. A wider distance
+/// keeps the two tiles that hold the most of the circle.
 fn flow_tiles_for(lat: f64, lon: f64, radius_mi: f64) -> Vec<FlowTileId> {
-    let mut wide = Vec::new();
+    let mut smallest = Vec::new();
     for zoom in (FLOW_MIN_ZOOM..=FLOW_MAX_ZOOM).rev() {
         let tiles = tiles_covering(lat, lon, radius_mi, zoom);
-        if !tiles.is_empty() && tiles.len() <= FLOW_TILE_CAP {
-            wide = tiles;
-            break;
+        if tiles.is_empty() {
+            continue;
+        }
+        if tiles.len() <= FLOW_TILE_CAP {
+            return tiles;
+        }
+        if smallest.is_empty() || tiles.len() < smallest.len() {
+            smallest = tiles;
         }
     }
-    if wide.is_empty() {
-        wide = tiles_covering(lat, lon, radius_mi, FLOW_MIN_ZOOM);
-        wide.truncate(FLOW_TILE_CAP);
+    if smallest.is_empty() {
+        smallest = tiles_covering(lat, lon, radius_mi, FLOW_MIN_ZOOM);
     }
-    if wide.iter().any(|tile| tile.z >= FLOW_LOCAL_ZOOM) {
-        return wide;
-    }
-    let mut seen: std::collections::BTreeSet<String> = wide.iter().map(|tile| tile.key()).collect();
-    for tile in local_flow_tiles(lat, lon, FLOW_LOCAL_ZOOM) {
-        if seen.insert(tile.key()) {
-            wide.push(tile);
-        }
-    }
-    wide
+    let miles = clamp_radius(radius_mi);
+    let bounds = region_bounds(lat, lon, miles);
+    smallest.sort_by(|a, b| {
+        let left = coverage(bounds, *a);
+        let right = coverage(bounds, *b);
+        right.total_cmp(&left).then(a.x.cmp(&b.x)).then(a.y.cmp(&b.y))
+    });
+    smallest.truncate(FLOW_TILE_CAP);
+    smallest
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -512,25 +527,11 @@ mod tests {
 
     #[test]
     fn penn_hills_tiles_match_the_shared_fixture() {
-        let region = flow_tiles_for(40.475, -79.835, 80.0);
-        let wide: Vec<_> = region.iter().filter(|tile| tile.z == 7).copied().collect();
-        assert_eq!(ids(&wide), vec![(7, 35, 47), (7, 36, 47), (7, 35, 48), (7, 36, 48)]);
-        let local: Vec<_> = region.iter().filter(|tile| tile.z == FLOW_LOCAL_ZOOM).copied().collect();
-        assert!(!local.is_empty() && local.len() <= FLOW_TILE_CAP);
-        assert!(region.iter().all(|tile| tile.z == 7 || tile.z == FLOW_LOCAL_ZOOM));
-
-        let close = flow_tiles_for(40.475, -79.835, 5.0);
-        let close_wide: Vec<_> = close.iter().filter(|tile| tile.z == 11).copied().collect();
-        assert_eq!(
-            ids(&close_wide),
-            vec![(11, 569, 771), (11, 570, 771), (11, 569, 772), (11, 570, 772)]
-        );
-        assert!(close.iter().any(|tile| tile.z == FLOW_LOCAL_ZOOM));
-
-        let far = flow_tiles_for(40.475, -79.835, 200.0);
-        let far_wide: Vec<_> = far.iter().filter(|tile| tile.z == 6).copied().collect();
-        assert_eq!(ids(&far_wide), vec![(6, 17, 23), (6, 18, 23), (6, 17, 24), (6, 18, 24)]);
-        assert!(far.iter().any(|tile| tile.z == FLOW_LOCAL_ZOOM));
+        assert_eq!(ids(&flow_tiles_for(40.475, -79.835, 80.0)), vec![(7, 35, 48), (7, 35, 47)]);
+        assert_eq!(ids(&flow_tiles_for(40.475, -79.835, 5.0)), vec![(9, 142, 192), (9, 142, 193)]);
+        assert_eq!(ids(&flow_tiles_for(40.475, -79.835, 200.0)), vec![(6, 17, 24), (6, 17, 23)]);
+        assert!(flow_tiles_for(40.475, -79.835, 80.0).iter().all(|tile| tile.z < 12));
+        assert!(flow_tiles_for(40.475, -79.835, 80.0).len() <= FLOW_TILE_CAP);
     }
 
     #[test]
@@ -539,7 +540,8 @@ mod tests {
         assert!(url.starts_with("https://api.tomtom.com/traffic/map/4/tile/flow/relative/7/35/48.pbf?"));
         assert_eq!(url.matches("/tile/flow/").count(), 1);
         assert!(url.contains("key=unit-test-key"));
-        assert!(url.contains("roadTypes=[0,1,2,3,4,5,6,7]"));
+        assert!(url.contains("roadTypes=[0,1,2,3]"));
+        assert!(!url.contains("roadTypes=[0,1,2,3,4"));
         assert!(!url.contains("36"));
     }
 
