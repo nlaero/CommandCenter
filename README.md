@@ -473,6 +473,7 @@ node --experimental-strip-types src/lib/news.test.ts
 node --experimental-strip-types src/lib/safety.test.ts
 node --experimental-strip-types src/lib/spaceWeather.test.ts
 node --experimental-strip-types src/lib/traffic.test.ts
+node deploy/pi-web/cctv-still.test.mjs
 node --experimental-strip-types src/lib/penndotCameras.test.ts
 node --experimental-strip-types src/lib/feedCaptions.test.ts
 node --experimental-strip-types src/lib/localAudio.test.ts

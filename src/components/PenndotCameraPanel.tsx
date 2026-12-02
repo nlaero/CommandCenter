@@ -7,6 +7,7 @@ import {
   camerasRotate,
   visibleCameras,
 } from "../lib/penndotCameras";
+import { TRAFFIC_STILL_REFRESH_MS } from "../lib/traffic";
 import type { SourceConfig, SourcePayload, TrafficCamera } from "../types";
 import { TrafficStill } from "./TrafficStill";
 
@@ -76,7 +77,7 @@ export function PenndotCameraPanel({ sourceId, source, configRevision = 0 }: Pro
   }, [rotate, seconds, placeKey, count]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setStamp(Date.now()), 60_000);
+    const timer = window.setInterval(() => setStamp(Date.now()), TRAFFIC_STILL_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -137,7 +138,8 @@ function CameraCell({ camera, stamp }: { camera: TrafficCamera; stamp: number })
       {view && !broken ? (
         <TrafficStill
           key={view.id}
-          src={`${view.imageUrl}?t=${Math.floor(stamp / 60_000)}`}
+          imageUrl={view.imageUrl}
+          stamp={stamp}
           onError={() => setBroken(true)}
         />
       ) : (

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { trafficEventsToBoardAlerts } from "./boardAlerts.ts";
 import { concealPenndotLogin, isPenndotLoginField, serverPenndotBlurb } from "./penndotAccount.ts";
 import {
+  arrivingCameraAlert,
+  CAMERA_ALERT_MILES,
   collectTraffic,
   compassNetworks,
   fetchPenndotEventPayload,
@@ -10,8 +12,12 @@ import {
   milesBetween,
   regionBounds,
   REGION_MILES,
+  TRAFFIC_STILL_REFRESH_MS,
+  trafficStillSrc,
   zoomToFit,
+  type CameraAlertWatch,
 } from "./traffic.ts";
+import type { TrafficCamera, TrafficEvent } from "../types.ts";
 
 const pennHills = { lat: 40.475, lon: -79.835 };
 const pennBounds = regionBounds(pennHills.lat, pennHills.lon);
@@ -710,5 +716,99 @@ assert.equal(concealPenndotLogin("camera.penndot", true), false);
 assert.equal(isPenndotLoginField("secret:penndot.password"), true);
 assert.match(serverPenndotBlurb("traffic.roads", "fallback"), /account on this server/);
 assert.doesNotMatch(serverPenndotBlurb("traffic.penndot", "fallback"), /password/);
+
+assert.equal(TRAFFIC_STILL_REFRESH_MS, 60_000);
+assert.ok(TRAFFIC_STILL_REFRESH_MS >= 30_000);
+const stillUrl = "https://www.511pa.com/map/Cctv/55";
+assert.equal(trafficStillSrc(stillUrl, 60_000), `${stillUrl}?t=1`);
+assert.equal(trafficStillSrc(stillUrl, 119_999), `${stillUrl}?t=1`);
+assert.equal(trafficStillSrc(stillUrl, 120_000), `${stillUrl}?t=2`);
+assert.equal(trafficStillSrc(stillUrl, 120_000, true), "/proxy/511pa/map/Cctv/55?t=2");
+assert.equal(
+  trafficStillSrc("https://evil.example/map/Cctv/55", 120_000, true),
+  "https://evil.example/map/Cctv/55?t=2",
+);
+assert.equal(trafficStillSrc(`${stillUrl}?x=1`, 60_000), `${stillUrl}?x=1&t=1`);
+
+function northOf(lat: number, lon: number, miles: number): number {
+  let step = miles / 69;
+  let next = lat;
+  while (milesBetween(lat, lon, next + step, lon) <= miles) {
+    next += step;
+    step *= 2;
+  }
+  for (let i = 0; i < 50; i += 1) {
+    step /= 2;
+    if (milesBetween(lat, lon, next + step, lon) <= miles) next += step;
+  }
+  return next;
+}
+
+function cameraAt(id: string, lat: number, lon: number, views = true): TrafficCamera {
+  return {
+    id,
+    name: id,
+    lat,
+    lon,
+    miles: 0,
+    views: views ? [{ id: "55", label: "East", imageUrl: stillUrl }] : [],
+  };
+}
+
+function travelEvent(
+  id: string,
+  lat: number,
+  lon: number,
+  severity: TrafficEvent["severity"] = "warn",
+  affectsTravel = true,
+): TrafficEvent {
+  return { id, title: id, kind: "incident", severity, affectsTravel, lat, lon, feedName: "PennDOT 511" };
+}
+
+const homeLat = 40.475;
+const homeLon = -79.835;
+const closeLat = northOf(homeLat, homeLon, 1);
+const edgeLat = northOf(homeLat, homeLon, CAMERA_ALERT_MILES);
+const farLat = northOf(homeLat, homeLon, CAMERA_ALERT_MILES + 0.4);
+assert.ok(milesBetween(homeLat, homeLon, closeLat, homeLon) <= CAMERA_ALERT_MILES);
+assert.ok(milesBetween(homeLat, homeLon, edgeLat, homeLon) <= CAMERA_ALERT_MILES);
+assert.ok(milesBetween(homeLat, homeLon, farLat, homeLon) > CAMERA_ALERT_MILES);
+
+const nearCam = cameraAt("cam-near", homeLat, homeLon);
+const edgeCam = cameraAt("cam-edge", edgeLat, homeLon);
+const farCam = cameraAt("cam-far", farLat, homeLon);
+const blindCam = cameraAt("cam-blind", homeLat, homeLon, false);
+const watch: CameraAlertWatch = { primed: false, seen: new Set() };
+const already = travelEvent("already", homeLat, homeLon, "alert");
+assert.equal(arrivingCameraAlert(watch, [already], [nearCam]), null);
+assert.equal(watch.primed, true);
+assert.equal(arrivingCameraAlert(watch, [already], [nearCam]), null);
+
+const missed = arrivingCameraAlert(watch, [already, travelEvent("far", homeLat, homeLon)], [farCam, blindCam]);
+assert.equal(missed, null);
+
+const opened = arrivingCameraAlert(
+  watch,
+  [already, travelEvent("near-warn", closeLat, homeLon), travelEvent("near-alert", edgeLat, homeLon, "alert")],
+  [nearCam, edgeCam, farCam, blindCam],
+);
+assert.equal(opened?.event.id, "near-alert");
+assert.equal(opened?.camera.id, "cam-edge");
+assert.equal(arrivingCameraAlert(watch, [already, travelEvent("near-alert", edgeLat, homeLon, "alert")], [edgeCam]), null);
+
+const infoWatch: CameraAlertWatch = { primed: true, seen: new Set() };
+assert.equal(
+  arrivingCameraAlert(infoWatch, [travelEvent("info", homeLat, homeLon, "info"), travelEvent("quiet", homeLat, homeLon, "alert", false)], [nearCam]),
+  null,
+);
+
+const tieWatch: CameraAlertWatch = { primed: true, seen: new Set() };
+const tied = arrivingCameraAlert(
+  tieWatch,
+  [travelEvent("b-warn", homeLat, homeLon), travelEvent("a-warn", homeLat, homeLon)],
+  [cameraAt("cam-b", homeLat, homeLon), cameraAt("cam-a", homeLat, homeLon)],
+);
+assert.equal(tied?.event.id, "a-warn");
+assert.equal(tied?.camera.id, "cam-a");
 
 console.log("traffic.test.ts ok");
