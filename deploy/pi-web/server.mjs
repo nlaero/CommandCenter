@@ -260,7 +260,9 @@ async function proxyData(req, res, prefix, targetBase, url) {
   if (prefix === "/proxy/ohgo" && typeof req.headers.authorization === "string") {
     headers.authorization = req.headers.authorization;
   }
+  const method = req.method === "HEAD" ? "HEAD" : "GET";
   const upstreamRes = await fetch(upstream, {
+    method,
     headers,
     redirect: prefix === "/proxy/penndot" ? "manual" : "follow",
   });
@@ -295,7 +297,8 @@ async function proxyData(req, res, prefix, targetBase, url) {
     const value = upstreamRes.headers.get(name);
     if (value) res.setHeader(name, value);
   }
-  if (upstreamRes.status === 304) {
+  if (method === "HEAD" || upstreamRes.status === 304) {
+    await upstreamRes.body?.cancel();
     res.end();
     return;
   }

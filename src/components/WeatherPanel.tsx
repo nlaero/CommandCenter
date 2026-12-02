@@ -10,6 +10,7 @@ import {
   readWeatherMaps,
   visibleWeatherMaps,
 } from "../lib/weatherMaps";
+import { WEATHER_IMAGE_REFRESH_MS, weatherImageStamps } from "../lib/weatherImage";
 import type { ScopeView, SourceConfig, SourcePayload, WeatherPayload } from "../types";
 
 type Props = {
@@ -20,17 +21,6 @@ type Props = {
 };
 
 type OverlayMode = "radar" | "satellite" | "both" | "none";
-
-function parseRefreshMs(refresh?: string): number {
-  if (!refresh) return 10 * 60_000;
-  const m = refresh.trim().match(/^(\d+)\s*([smh])$/i);
-  if (!m) return 10 * 60_000;
-  const n = Number(m[1]);
-  const unit = m[2].toLowerCase();
-  if (unit === "s") return Math.max(30_000, n * 1000);
-  if (unit === "m") return Math.max(60_000, n * 60_000);
-  return Math.max(60_000, n * 60 * 60_000);
-}
 
 function formatWhen(value?: string): string {
   if (!value) return "—";
@@ -117,8 +107,7 @@ export function WeatherPanel({ sourceId, source, configRevision = 0 }: Props) {
     }
 
     void load(false);
-    const ms = parseRefreshMs(source.refresh);
-    const timer = window.setInterval(() => void load(true), ms);
+    const timer = window.setInterval(() => void load(true), WEATHER_IMAGE_REFRESH_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -128,7 +117,6 @@ export function WeatherPanel({ sourceId, source, configRevision = 0 }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     sourceId,
-    source.refresh,
     source.type,
     JSON.stringify(source.params),
     configRevision,
@@ -340,13 +328,14 @@ export function WeatherPanel({ sourceId, source, configRevision = 0 }: Props) {
                 key={scope.id}
                 scope={scope}
                 overlay={overlay}
+                radarTime={weather?.layers.radarTime}
                 highlighted={focused?.id === scope.id}
                 onFocus={() => setActiveScope(scope.id)}
               />
             ))}
           </div>
         ) : focused ? (
-          <ScopeMap scope={focused} overlay={overlay} highlighted />
+          <ScopeMap scope={focused} overlay={overlay} radarTime={weather?.layers.radarTime} highlighted />
         ) : !loading && !error ? (
           <p className="weather-empty">No scopes configured for this source.</p>
         ) : null}
@@ -365,16 +354,24 @@ export function WeatherPanel({ sourceId, source, configRevision = 0 }: Props) {
 function ScopeMap({
   scope,
   overlay,
+  radarTime,
   highlighted,
   onFocus,
 }: {
   scope: ScopeView;
   overlay: OverlayMode;
+  radarTime?: number;
   highlighted?: boolean;
   onFocus?: () => void;
 }) {
   const showRadar = overlay === "radar" || overlay === "both";
   const showSat = overlay === "satellite" || overlay === "both";
+  const stamps = weatherImageStamps({
+    overlay,
+    radarTime,
+    satelliteTime: scope.satelliteTime,
+  });
+  const stampLabel = stamps.map((stamp) => `${stamp.label} ${stamp.text}`).join(", ");
 
   return (
     <div
@@ -392,7 +389,7 @@ function ScopeMap({
             }
           : undefined
       }
-      aria-label={`${scope.label} map`}
+      aria-label={`${scope.label} map${stampLabel ? `, ${stampLabel}` : ""}`}
     >
       <div className="weather-scope-label">
         <span>{scope.label}</span>
@@ -428,6 +425,15 @@ function ScopeMap({
             loading="eager"
             draggable={false}
           />
+        ) : null}
+        {stamps.length ? (
+          <div className="weather-image-time">
+            {stamps.map((stamp) => (
+              <div key={stamp.kind}>
+                {stamp.label} · {stamp.text}
+              </div>
+            ))}
+          </div>
         ) : null}
       </div>
     </div>

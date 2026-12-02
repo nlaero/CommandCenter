@@ -9,6 +9,7 @@ import { fetchNewsInBrowser } from "./news";
 import { fetchSpaceInBrowser } from "./spaceWeather";
 import { fetchUsgsInBrowser } from "./usgs";
 import { isPiWebBuild, unlockAuthHeaders } from "./webUnlock";
+import { httpDateToUnix, versionedImageUrl } from "./weatherImage";
 import { xClientIdError } from "./xFollow";
 import type {
   AppState,
@@ -439,6 +440,20 @@ const GOES_CONUS =
 const GOES_FULL_DISK =
   "https://cdn.star.nesdis.noaa.gov/GOES16/ABI/FD/GEOCOLOR/latest.jpg";
 
+function satelliteUrlFor(id: string): string {
+  return id === "nationwide" ? GOES_FULL_DISK : GOES_CONUS;
+}
+
+async function goesImageTime(absoluteUrl: string): Promise<number | undefined> {
+  try {
+    const res = await fetch(browserProxyUrl("goes", absoluteUrl), { method: "HEAD" });
+    if (!res.ok) return undefined;
+    return httpDateToUnix(res.headers.get("last-modified"));
+  } catch {
+    return undefined;
+  }
+}
+
 function buildScope(
   id: string,
   lat: number,
@@ -446,6 +461,7 @@ function buildScope(
   radarHost: string,
   radarPath: string | null,
   showSatellite: boolean,
+  satelliteTime?: number,
 ): ScopeView {
   // RainViewer free personal API max zoom is 7 (2026 transition).
   const meta =
@@ -488,8 +504,9 @@ function buildScope(
     tiles,
     gridSize: meta.grid,
     satelliteImageUrl: showSatellite
-      ? browserProxyUrl("goes", meta.sat)
+      ? versionedImageUrl(browserProxyUrl("goes", meta.sat), satelliteTime)
       : undefined,
+    satelliteTime: showSatellite ? satelliteTime : undefined,
   };
 }
 
@@ -637,8 +654,19 @@ async function browserFetchWeather(source: SourceConfig): Promise<SourcePayload>
     }
   }
 
+  const satelliteTimes = new Map<string, number>();
+  if (showSatellite) {
+    const urls = [...new Set(scopes.map(satelliteUrlFor))];
+    await Promise.all(
+      urls.map(async (url) => {
+        const time = await goesImageTime(url);
+        if (time != null) satelliteTimes.set(url, time);
+      }),
+    );
+  }
+  const conusTime = satelliteTimes.get(GOES_CONUS);
   const satelliteImageUrl = showSatellite
-    ? browserProxyUrl("goes", GOES_CONUS)
+    ? versionedImageUrl(browserProxyUrl("goes", GOES_CONUS), conusTime)
     : undefined;
 
   const alerts = await browserFetchNwsAlerts(lat, lon);
@@ -648,7 +676,15 @@ async function browserFetchWeather(source: SourceConfig): Promise<SourcePayload>
     conditions,
     hourly,
     scopes: scopes.map((id) =>
-      buildScope(id, lat, lon, radarHost, radarPath, showSatellite),
+      buildScope(
+        id,
+        lat,
+        lon,
+        radarHost,
+        radarPath,
+        showSatellite,
+        satelliteTimes.get(satelliteUrlFor(id)),
+      ),
     ),
     layers: { showRadar, showSatellite, radarTime, satelliteImageUrl },
     alerts,

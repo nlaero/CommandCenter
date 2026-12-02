@@ -239,6 +239,8 @@ export type ScopeView = {
   tiles: MapTile[];
   gridSize: number;
   satelliteImageUrl?: string;
+  /** Unix seconds for the GOES still drawn on this map. */
+  satelliteTime?: number;
 };
 
 export type WeatherLayers = {

@@ -136,7 +136,9 @@ function browserProxy(): Plugin {
               headers.authorization = authorization;
             }
           }
+          const method = req.method === "HEAD" ? "HEAD" : "GET";
           const upstreamRes = await fetch(upstream, {
+            method,
             headers,
             redirect: prefix === "/proxy/penndot" ? "manual" : "follow",
           });
@@ -177,7 +179,8 @@ function browserProxy(): Plugin {
             const value = upstreamRes.headers.get(name);
             if (value) res.setHeader(name, value);
           }
-          if (upstreamRes.status === 304) {
+          if (method === "HEAD" || upstreamRes.status === 304) {
+            await upstreamRes.body?.cancel();
             res.end();
             return;
           }
