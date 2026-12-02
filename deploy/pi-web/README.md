@@ -41,7 +41,7 @@ VITE_PI_WEB=true npm run build
 
 ```bash
 # example: copy to Pi
-rsync -a --delete dist/ deploy/pi-web/server.mjs deploy/pi-web/command-center-web.service \
+rsync -a --delete dist/ deploy/pi-web/server.mjs deploy/pi-web/penndot-proxy.mjs deploy/pi-web/command-center-web.service \
   nlaero@10.0.0.85:/tmp/cc-web-stage/
 # on Pi: install into /opt/command-center-web and restart unit (see below)
 ```
@@ -63,10 +63,12 @@ sudo chmod 600 /etc/command-center-web.env
 # Leave the values unset in git:
 #   CC_PENNDOT_USERNAME
 #   CC_PENNDOT_PASSWORD
-# The traffic panel and the PennDOT events panel both use them.
-# Public 511PA camera stills do not.
+# When both are set, Traffic and PennDOT events use that account and the
+# add-panel form does not ask for a username or password. The server sends
+# the account only to /liveEvents, /plannedEvents, and /winterConditions
+# on eventsdata.dot.pa.gov. Public 511PA camera stills do not use it.
 
-# place dist/ + server.mjs under /opt/command-center-web/
+# place dist/, server.mjs, and penndot-proxy.mjs under /opt/command-center-web/
 sudo cp deploy/pi-web/command-center-web.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now command-center-web

@@ -1,5 +1,6 @@
 import { booleanFieldChecked } from "../lib/formFields";
 import { applyBroadcastifyPreset, PENN_HILLS_FEED } from "../lib/broadcastifyPreset";
+import { isPenndotLoginField } from "../lib/penndotAccount";
 import { fillTransitUrls } from "../lib/sourceDraft";
 import type { AdapterDefinition, AdapterField } from "../types";
 import { LocalAudioField } from "./LocalAudioField";
@@ -17,6 +18,8 @@ type Props = {
   sources: Record<string, { type: string; params: Record<string, unknown> }>;
   busy?: boolean;
   editing?: boolean;
+  /** Pi board already has the event-feed account, so these fields stay off the form. */
+  concealPenndotLogin?: boolean;
   onParams: (params: Record<string, unknown>) => void;
   onSecrets: (secrets: Record<string, string>) => void;
 };
@@ -48,6 +51,7 @@ export function SourceFields({
   sources,
   busy,
   editing,
+  concealPenndotLogin,
   onParams,
   onSecrets,
 }: Props) {
@@ -96,6 +100,7 @@ export function SourceFields({
   return (
     <div className="form-grid">
       {adapter.fields.map((field) => {
+        if (concealPenndotLogin && isPenndotLoginField(field.key)) return null;
         if (field.kind === "weatherMaps") {
           return (
             <div className="field" key={field.key}>

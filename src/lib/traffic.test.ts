@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { trafficEventsToBoardAlerts } from "./boardAlerts.ts";
+import { concealPenndotLogin, isPenndotLoginField, serverPenndotBlurb } from "./penndotAccount.ts";
 import {
   collectTraffic,
   compassNetworks,
   fetchPenndotEventPayload,
+  fetchTrafficPayload,
   feedsFor,
   milesBetween,
   regionBounds,
@@ -609,5 +611,104 @@ const outside = await fetchPenndotEventPayload(
 assert.match(outside.note, /does not reach Pennsylvania/);
 assert.equal(outside.traffic.events.length, 0);
 assert.equal(outside.traffic.cameras.length, 0);
+
+function headerAuth(init?: RequestInit): string {
+  const headers = init?.headers;
+  if (!headers || headers instanceof Headers || Array.isArray(headers)) return "";
+  const value = headers.authorization ?? headers.Authorization;
+  return typeof value === "string" ? value : "";
+}
+
+function jsonResponse(status: number, body: unknown, extra?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...extra },
+  });
+}
+
+const missingAuth = () => new Response(null, { status: 401, headers: { "x-cc-auth": "missing" } });
+const refusedAuth = () => new Response(null, { status: 401 });
+const liveEventBody = {
+  values: [
+    {
+      eventID: 581,
+      eventType: "roadwork",
+      facility: "HITE RD",
+      fromLocLatLong: "40.566278,-79.795637",
+      laneStatus: "Lane Restriction",
+      description: "Roadwork on HITE RD.",
+    },
+  ],
+};
+
+function penndotGet(mode: "server" | "missing" | "saved" | "refused") {
+  const calls: Array<{ url: string; authorization: string }> = [];
+  const get = async (url: string, init?: RequestInit) => {
+    const authorization = headerAuth(init);
+    calls.push({ url, authorization });
+    if (url.startsWith("/proxy/511pa")) return jsonResponse(200, { data: [], recordsTotal: 0 });
+    if (mode === "server") return jsonResponse(200, liveEventBody);
+    if (mode === "missing") return missingAuth();
+    if (!authorization) return missingAuth();
+    if (mode === "refused") return refusedAuth();
+    return jsonResponse(200, liveEventBody);
+  };
+  return { get, calls };
+}
+
+const savedSecrets = { "penndot.username": "panel-user", "penndot.password": "panel-secret" };
+
+const serverHeld = penndotGet("server");
+const fromServer = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, serverHeld.get, true);
+assert.equal(fromServer.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "live");
+assert.ok(fromServer.traffic.events.some((event) => event.id === "penndot:581"));
+assert.ok(serverHeld.calls.every((call) => call.authorization === ""));
+assert.equal(serverHeld.calls.filter((call) => call.url.startsWith("/proxy/penndot/")).length, 3);
+assert.doesNotMatch(fromServer.note, /panel-secret/);
+
+const fallback = penndotGet("saved");
+const fromSaved = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, fallback.get, true);
+assert.equal(fromSaved.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "live");
+assert.ok(fromSaved.traffic.events.some((event) => event.id === "penndot:581"));
+const eventCalls = fallback.calls.filter((call) => call.url.startsWith("/proxy/penndot/"));
+assert.equal(eventCalls.length, 6);
+assert.ok(eventCalls.slice(0, 3).every((call) => call.authorization === ""));
+assert.ok(eventCalls.slice(3).every((call) => call.authorization.startsWith("Basic ")));
+assert.doesNotMatch(fromSaved.note, /panel-secret/);
+
+const noAccount = penndotGet("missing");
+const needsAccount = await fetchPenndotEventPayload(pennHills, {}, 80, noAccount.get, true);
+assert.equal(needsAccount.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "needs-credentials");
+assert.ok(noAccount.calls.every((call) => call.authorization === ""));
+assert.match(needsAccount.note, /PennDOT username/);
+
+const stillMissing = penndotGet("missing");
+const savedButMissing = await fetchTrafficPayload(pennHills, savedSecrets, stillMissing.get, 80, true);
+assert.equal(savedButMissing.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "needs-credentials");
+assert.equal(savedButMissing.traffic.feeds.find((feed) => feed.id === "penndot")?.status === "error", false);
+const missingCalls = stillMissing.calls.filter((call) => call.url.startsWith("/proxy/penndot/"));
+assert.equal(missingCalls.length, 6);
+assert.ok(missingCalls.slice(3).every((call) => call.authorization.startsWith("Basic ")));
+
+const rejected = penndotGet("refused");
+const refusedSaved = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, rejected.get, true);
+assert.equal(refusedSaved.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "error");
+assert.match(refusedSaved.traffic.feeds.find((feed) => feed.id === "penndot")?.detail ?? "", /refused/);
+assert.doesNotMatch(refusedSaved.note, /panel-secret/);
+
+const desktop = penndotGet("saved");
+const fromDesktop = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, desktop.get, false);
+assert.equal(fromDesktop.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "live");
+assert.ok(desktop.calls.every((call) => call.authorization.startsWith("Basic ")));
+assert.equal(desktop.calls.length, 3);
+
+assert.equal(concealPenndotLogin("traffic.roads", true), true);
+assert.equal(concealPenndotLogin("traffic.penndot", true), true);
+assert.equal(concealPenndotLogin("traffic.roads", null), true);
+assert.equal(concealPenndotLogin("traffic.roads", false), false);
+assert.equal(concealPenndotLogin("camera.penndot", true), false);
+assert.equal(isPenndotLoginField("secret:penndot.password"), true);
+assert.match(serverPenndotBlurb("traffic.roads", "fallback"), /account on this server/);
+assert.doesNotMatch(serverPenndotBlurb("traffic.penndot", "fallback"), /password/);
 
 console.log("traffic.test.ts ok");

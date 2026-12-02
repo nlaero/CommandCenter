@@ -285,14 +285,9 @@ export async function fetchTrafficPayload(
 
   const jobs: Array<Promise<void>> = [];
   if (needed.has("penndot") && (localPenndot || serverAuth)) {
-    const headers = penndotHeaders(penndotUser, penndotPassword, serverAuth);
     jobs.push(
-      loadPenndotEventBodies(get, headers).then((loaded) => {
-        if (penndotAuthMissing(loaded) && !localPenndot) return;
-        bodies.penndotEvents = loaded.penndotEvents;
-        bodies.penndotPlanned = loaded.penndotPlanned;
-        bodies.penndotWinter = loaded.penndotWinter;
-        penndotReady = true;
+      loadPenndotEvents(get, penndotUser, penndotPassword, serverAuth).then((loaded) => {
+        penndotReady = storePenndotEvents(bodies, loaded);
       }),
     );
   }
@@ -406,13 +401,8 @@ export async function fetchPenndotEventPayload(
   const bodies: TrafficBodies = {};
   let penndotReady = localPenndot;
   if (localPenndot || serverAuth) {
-    const loaded = await loadPenndotEventBodies(get, penndotHeaders(penndotUser, penndotPassword, serverAuth));
-    if (!penndotAuthMissing(loaded) || localPenndot) {
-      bodies.penndotEvents = loaded.penndotEvents;
-      bodies.penndotPlanned = loaded.penndotPlanned;
-      bodies.penndotWinter = loaded.penndotWinter;
-      penndotReady = true;
-    }
+    const loaded = await loadPenndotEvents(get, penndotUser, penndotPassword, serverAuth);
+    penndotReady = storePenndotEvents(bodies, loaded);
   }
   return collectTraffic({
     lat: place.lat,
@@ -1520,13 +1510,37 @@ export async function loadPenndotCameraRecords(
   return { json: { data: records } };
 }
 
-function penndotHeaders(
+function savedPenndotHeaders(user: string, pass: string): Record<string, string> | undefined {
+  if (user && pass) return { authorization: basicAuth(user, pass) };
+  return undefined;
+}
+
+/**
+ * On the Pi, try the server env account first and leave the saved password in the browser.
+ * If the server has no account, retry with the username and password saved on the panel.
+ */
+async function loadPenndotEvents(
+  get: (url: string, init?: RequestInit) => Promise<Response>,
   user: string,
   pass: string,
   serverAuth: boolean,
-): Record<string, string> | undefined {
-  if (user && pass && !serverAuth) return { authorization: basicAuth(user, pass) };
-  return undefined;
+): Promise<Pick<TrafficBodies, "penndotEvents" | "penndotPlanned" | "penndotWinter">> {
+  const saved = savedPenndotHeaders(user, pass);
+  if (!serverAuth) return loadPenndotEventBodies(get, saved);
+  const fromServer = await loadPenndotEventBodies(get);
+  if (penndotAuthMissing(fromServer) && saved) return loadPenndotEventBodies(get, saved);
+  return fromServer;
+}
+
+function storePenndotEvents(
+  bodies: TrafficBodies,
+  loaded: Pick<TrafficBodies, "penndotEvents" | "penndotPlanned" | "penndotWinter">,
+): boolean {
+  if (penndotAuthMissing(loaded)) return false;
+  bodies.penndotEvents = loaded.penndotEvents;
+  bodies.penndotPlanned = loaded.penndotPlanned;
+  bodies.penndotWinter = loaded.penndotWinter;
+  return true;
 }
 
 async function loadPenndotEventBodies(

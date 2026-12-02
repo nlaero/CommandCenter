@@ -127,13 +127,13 @@ A row that can change travel time (a closure, crash, lane restriction, meaningfu
 
 The app asks a feed only when that circle meets the feed's coverage. A place with no free feed still shows the map, and the note says so. Credentials stay in the OS keyring. The basemap is Esri Dark Gray. Ohio's OHGO key is not on this source right now.
 
-**In the app:** Settings → Panels → Traffic / road conditions. Confirm a place the same way as weather. Set the distance. Save the PennDOT username and password only if this region reaches Pennsylvania and you want live incidents, construction, and road closures. Add panel. Open a camera from the Cameras list or from a mark on the map.
+**In the app:** Settings → Panels → Traffic / road conditions. Confirm a place the same way as weather. Set the distance. Save the PennDOT username and password only if this region reaches Pennsylvania and you want live incidents, construction, and road closures. On the Pi web board, Traffic uses the server account when `CC_PENNDOT_USERNAME` and `CC_PENNDOT_PASSWORD` are set, and the form does not ask for them. Add panel. Open a camera from the Cameras list or from a mark on the map.
 
 ## PennDOT events
 
 The same Pennsylvania event feed, in its own panel. It lists incidents, construction, road closures, and winter road conditions inside the distance set on that panel. It does not list other states, and it does not open cameras. The username and password are the same OS keyring entries as Traffic (`penndot.username` and `penndot.password`). On the Pi web board those values stay in the server environment. See `deploy/pi-web/README.md`.
 
-**In the app:** Settings → Panels → PennDOT events. Confirm a place, set the distance, and save the PennDOT username and password if they are not already stored. Add panel.
+**In the app:** Settings → Panels → PennDOT events. Confirm a place, set the distance, and save the PennDOT username and password if they are not already stored. On the Pi web board, this panel uses the same server account as Traffic when those environment variables are set, and the form does not ask for them. Add panel.
 
 ## PennDOT cameras
 

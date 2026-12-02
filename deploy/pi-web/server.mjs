@@ -17,7 +17,8 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { penndotAccountConfigured, penndotEventUrl } from "./penndot-proxy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(process.env.CC_WEB_ROOT || path.join(__dirname, "../../dist"));
@@ -207,7 +208,27 @@ function penndotProxyAuthorization(clientAuthorization) {
 }
 
 async function proxyData(req, res, prefix, targetBase, url) {
-  const upstream = targetBase + url.slice(prefix.length);
+  let upstream = targetBase + url.slice(prefix.length);
+  /** @type {string} */
+  let penndotAuthorization = "";
+  if (prefix === "/proxy/penndot") {
+    const target = penndotEventUrl(url);
+    if (!target) {
+      json(res, 404, { message: "not found" });
+      return;
+    }
+    upstream = target.href;
+    penndotAuthorization = penndotProxyAuthorization(
+      typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+    );
+    if (!penndotAuthorization) {
+      res.statusCode = 401;
+      res.setHeader("x-cc-auth", "missing");
+      res.setHeader("cache-control", "no-store");
+      res.end();
+      return;
+    }
+  }
   const headers = {
     "user-agent":
       prefix === "/proxy/usgs"
@@ -226,23 +247,19 @@ async function proxyData(req, res, prefix, targetBase, url) {
     headers["if-modified-since"] = req.headers["if-modified-since"];
   }
   if (prefix === "/proxy/511pa") headers["x-requested-with"] = "XMLHttpRequest";
-  if (prefix === "/proxy/penndot") {
-    const authorization = penndotProxyAuthorization(
-      typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-    );
-    if (!authorization) {
-      res.statusCode = 401;
-      res.setHeader("x-cc-auth", "missing");
-      res.setHeader("cache-control", "no-store");
-      res.end();
-      return;
-    }
-    headers.authorization = authorization;
-  }
+  if (penndotAuthorization) headers.authorization = penndotAuthorization;
   if (prefix === "/proxy/ohgo" && typeof req.headers.authorization === "string") {
     headers.authorization = req.headers.authorization;
   }
-  const upstreamRes = await fetch(upstream, { headers });
+  const upstreamRes = await fetch(upstream, {
+    headers,
+    redirect: prefix === "/proxy/penndot" ? "manual" : "follow",
+  });
+  if (prefix === "/proxy/penndot" && upstreamRes.status >= 300 && upstreamRes.status < 400) {
+    await upstreamRes.body?.cancel();
+    json(res, 502, { message: "PennDOT event feed redirected." });
+    return;
+  }
   res.statusCode = upstreamRes.status;
   for (const name of [
     "content-type",
@@ -421,6 +438,10 @@ async function handler(req, res) {
       json(res, 200, { ok: true, service: "command-center-web", root: ROOT });
       return;
     }
+    if (url.startsWith("/api/penndot")) {
+      json(res, 200, { configured: penndotAccountConfigured() });
+      return;
+    }
     if (url.startsWith("/proxy/media")) {
       await proxyMedia(req, res, url);
       return;
@@ -440,21 +461,29 @@ async function handler(req, res) {
   }
 }
 
-if (!UNLOCK_PASSWORD) {
-  console.error("CC_WEB_UNLOCK_PASSWORD is required");
-  process.exit(1);
-}
-if (!fs.existsSync(ROOT)) {
-  console.error(`Static root missing: ${ROOT} (build with VITE_PI_WEB=true first)`);
-  process.exit(1);
+function runningAsServer() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return import.meta.url === pathToFileURL(path.resolve(entry)).href;
 }
 
-await ensureDataDir();
-const server = http.createServer((req, res) => {
-  void handler(req, res);
-});
-server.listen(PORT, HOST, () => {
-  console.log(`command-center-web listening on http://${HOST}:${PORT}`);
-  console.log(`static root: ${ROOT}`);
-  console.log(`board file: ${BOARD_FILE}`);
-});
+if (runningAsServer()) {
+  if (!UNLOCK_PASSWORD) {
+    console.error("CC_WEB_UNLOCK_PASSWORD is required");
+    process.exit(1);
+  }
+  if (!fs.existsSync(ROOT)) {
+    console.error(`Static root missing: ${ROOT} (build with VITE_PI_WEB=true first)`);
+    process.exit(1);
+  }
+
+  await ensureDataDir();
+  const server = http.createServer((req, res) => {
+    void handler(req, res);
+  });
+  server.listen(PORT, HOST, () => {
+    console.log(`command-center-web listening on http://${HOST}:${PORT}`);
+    console.log(`static root: ${ROOT}`);
+    console.log(`board file: ${BOARD_FILE}`);
+  });
+}

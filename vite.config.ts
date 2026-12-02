@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import process from "node:process";
 import { captionFailureText, transcribeClip } from "./scripts/local-captions.mjs";
+import { penndotAccountConfigured, penndotEventUrl } from "./deploy/pi-web/penndot-proxy.mjs";
 import { isAllowedNewsUrl, NEWS_USER_AGENT } from "./src/lib/news.ts";
 
 const host = process.env.TAURI_DEV_HOST;
@@ -46,13 +47,42 @@ function browserProxy(): Plugin {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const url = req.url ?? "";
+        if (url.startsWith("/api/penndot")) {
+          res.statusCode = 200;
+          res.setHeader("content-type", "application/json");
+          res.setHeader("cache-control", "no-store");
+          res.end(JSON.stringify({ configured: penndotAccountConfigured() }));
+          return;
+        }
         const match = Object.entries(routes).find(([prefix]) => url.startsWith(prefix));
         if (!match) {
           next();
           return;
         }
         const [prefix, target] = match;
-        const upstream = target + url.slice(prefix.length);
+        let upstream = target + url.slice(prefix.length);
+        let penndotAuthorization = "";
+        if (prefix === "/proxy/penndot") {
+          const penndotTarget = penndotEventUrl(url);
+          if (!penndotTarget) {
+            res.statusCode = 404;
+            res.setHeader("content-type", "application/json");
+            res.setHeader("cache-control", "no-store");
+            res.end(JSON.stringify({ message: "not found" }));
+            return;
+          }
+          upstream = penndotTarget.href;
+          penndotAuthorization = penndotProxyAuthorization(
+            typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+          );
+          if (!penndotAuthorization) {
+            res.statusCode = 401;
+            res.setHeader("x-cc-auth", "missing");
+            res.setHeader("cache-control", "no-store");
+            res.end();
+            return;
+          }
+        }
         try {
           const headers: Record<string, string> = {
             "user-agent":
@@ -72,26 +102,25 @@ function browserProxy(): Plugin {
           if (prefix === "/proxy/511pa") {
             headers["x-requested-with"] = "XMLHttpRequest";
           }
-          if (prefix === "/proxy/penndot") {
-            const authorization = penndotProxyAuthorization(
-              typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-            );
-            if (!authorization) {
-              res.statusCode = 401;
-              res.setHeader("x-cc-auth", "missing");
-              res.setHeader("cache-control", "no-store");
-              res.end();
-              return;
-            }
-            headers.authorization = authorization;
-          }
+          if (penndotAuthorization) headers.authorization = penndotAuthorization;
           if (prefix === "/proxy/ohgo") {
             const authorization = req.headers.authorization;
             if (typeof authorization === "string" && authorization.trim()) {
               headers.authorization = authorization;
             }
           }
-          const upstreamRes = await fetch(upstream, { headers });
+          const upstreamRes = await fetch(upstream, {
+            headers,
+            redirect: prefix === "/proxy/penndot" ? "manual" : "follow",
+          });
+          if (prefix === "/proxy/penndot" && upstreamRes.status >= 300 && upstreamRes.status < 400) {
+            await upstreamRes.body?.cancel();
+            res.statusCode = 502;
+            res.setHeader("content-type", "application/json");
+            res.setHeader("cache-control", "no-store");
+            res.end(JSON.stringify({ message: "PennDOT event feed redirected." }));
+            return;
+          }
           res.statusCode = upstreamRes.status;
           for (const name of [
             "content-type",
