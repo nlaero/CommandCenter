@@ -42,7 +42,7 @@ pub struct SourcePayload {
     /// Present for `x.follow`. Posts from accounts the signed-in user follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_feed: Option<x::FollowFeed>,
-    /// Present for `traffic.roads`. Regional map plus road incidents.
+    /// Present for `traffic.roads` and `traffic.penndot`. Regional map plus road incidents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic: Option<traffic::TrafficPayload>,
     /// Present for `news.rss`. Headlines and the per-feed poll schedule.
@@ -215,6 +215,26 @@ pub fn fetch_source(
         "traffic.roads" => {
             let secrets = resolve_secrets(&source.secrets)?;
             let result = traffic::fetch(source, &secrets)?;
+            Ok(SourcePayload {
+                source_id: source_id.to_string(),
+                type_id: source.type_id.clone(),
+                fetched_at: result.fetched_at,
+                attribution: Some(result.attribution),
+                note: result.note,
+                incidents: vec![],
+                feed: None,
+                weather: None,
+                quake: None,
+                space: None,
+                x_feed: None,
+                traffic: Some(result.traffic),
+                news: None,
+                watch: None,
+            })
+        }
+        "traffic.penndot" => {
+            let secrets = resolve_secrets(&source.secrets)?;
+            let result = traffic::fetch_events(source, &secrets)?;
             Ok(SourcePayload {
                 source_id: source_id.to_string(),
                 type_id: source.type_id.clone(),

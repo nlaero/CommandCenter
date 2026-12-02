@@ -23,6 +23,7 @@ const RADIUS: Record<string, { min: number; max: number; fallback: number }> = {
   "tfr.faa": { min: 10, max: 400, fallback: 80 },
   "spills.uscg": { min: 5, max: 200, fallback: 40 },
   "traffic.roads": { min: 5, max: 200, fallback: 80 },
+  "traffic.penndot": { min: 5, max: 200, fallback: 80 },
   "camera.penndot": { min: 5, max: 200, fallback: 80 },
 };
 
@@ -129,7 +130,10 @@ export function editParams(typeId: string, params: Record<string, unknown>): Rec
     if (next.rotateMaps === undefined) next.rotateMaps = false;
     if (next.mapRotateSec === undefined || next.mapRotateSec === "") next.mapRotateSec = 30;
   }
-  if (typeId === "traffic.roads" && (next.radiusMi === undefined || next.radiusMi === "")) {
+  if (
+    (typeId === "traffic.roads" || typeId === "traffic.penndot") &&
+    (next.radiusMi === undefined || next.radiusMi === "")
+  ) {
     next.radiusMi = 80;
   }
   if (typeId === "camera.penndot") {
@@ -162,7 +166,9 @@ export function sourceHint(typeId: string): string | null {
     case "lightning.glm":
       return "NOAA GOES-East lightning. Flashes outside the radius are dropped.";
     case "traffic.roads":
-      return "The distance is how far from the confirmed place the map and monitoring reach. PennDOT cameras inside that distance open from the panel.";
+      return "The distance is how far from the confirmed place the map and monitoring reach. PennDOT events inside that distance are listed with the cameras. The cameras are public 511PA stills.";
+    case "traffic.penndot":
+      return "The same PennDOT event feed as Traffic, limited to this distance. Incidents, construction, road closures, and winter road conditions are listed here. Cameras stay on Traffic and on PennDOT cameras.";
     case "camera.penndot":
       return "These stills come from the public 511PA list, so a PennDOT key is not required. The view holds the number of cameras you pick and can rotate through the rest inside the distance.";
     case "disease.who":

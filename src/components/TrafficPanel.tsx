@@ -68,6 +68,7 @@ function kindLabel(kind: TrafficKind): string {
 }
 
 export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
+  const showCameras = source.type !== "traffic.penndot";
   const [payload, setPayload] = useState<SourcePayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -112,7 +113,8 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
           trafficEventsToBoardAlerts({
             sourceId,
             sourceType: source.type,
-            sourceLabel: next.traffic?.label || "Traffic",
+            sourceLabel:
+              next.traffic?.label || (source.type === "traffic.penndot" ? "PennDOT events" : "Traffic"),
             events: next.traffic?.events ?? [],
           }),
         );
@@ -147,7 +149,11 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
         <span className="incident-meta">
           {loading && !payload ? "Loading…" : null}
           {traffic
-            ? `${traffic.label ? `${traffic.label} · ` : ""}${traffic.radiusMi} mi · ${events.length} roads · ${cameras.length} cameras · ${travelCount} affecting travel`
+            ? `${traffic.label ? `${traffic.label} · ` : ""}${traffic.radiusMi} mi · ${
+                showCameras
+                  ? `${events.length} roads · ${cameras.length} cameras`
+                  : `${events.length} events`
+              } · ${travelCount} affecting travel`
             : null}
           {payload ? ` · ${formatWhen(payload.fetchedAt)}` : null}
         </span>
@@ -157,22 +163,24 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
 
       <div className="traffic-layout">
         <div className="incident-feed" role="list" aria-label={listMode === "cameras" ? "PennDOT cameras" : "Road incidents and conditions"}>
-          <div className="traffic-switch" role="group" aria-label="Traffic list">
-            <button
-              type="button"
-              className={`btn btn-ghost${listMode === "roads" ? " active" : ""}`}
-              onClick={() => setListMode("roads")}
-            >
-              Roads
-            </button>
-            <button
-              type="button"
-              className={`btn btn-ghost${listMode === "cameras" ? " active" : ""}`}
-              onClick={() => setListMode("cameras")}
-            >
-              Cameras{cameras.length ? ` ${cameras.length}` : ""}
-            </button>
-          </div>
+          {showCameras ? (
+            <div className="traffic-switch" role="group" aria-label="Traffic list">
+              <button
+                type="button"
+                className={`btn btn-ghost${listMode === "roads" ? " active" : ""}`}
+                onClick={() => setListMode("roads")}
+              >
+                Roads
+              </button>
+              <button
+                type="button"
+                className={`btn btn-ghost${listMode === "cameras" ? " active" : ""}`}
+                onClick={() => setListMode("cameras")}
+              >
+                Cameras{cameras.length ? ` ${cameras.length}` : ""}
+              </button>
+            </div>
+          ) : null}
           {listMode === "cameras"
             ? cameras.map((item) => (
                 <button
@@ -262,7 +270,7 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
               radiusMi={traffic.radiusMi}
               home={{ lat: traffic.lat, lon: traffic.lon, label: traffic.label }}
               events={listMode === "roads" ? events : []}
-              cameras={cameras}
+              cameras={showCameras ? cameras : []}
               selectedId={selected?.id ?? null}
               openCamera={openCamera}
               pictureStamp={pictureStamp}

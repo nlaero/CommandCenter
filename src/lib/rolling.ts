@@ -37,6 +37,7 @@ export function sourceGroup(typeId: string): string {
     case "nuclear.nrc":
       return "Water and hazards";
     case "traffic.roads":
+    case "traffic.penndot":
     case "camera.penndot":
     case "transit.gtfs":
       return "Travel";

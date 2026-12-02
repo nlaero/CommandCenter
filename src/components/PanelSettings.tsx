@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ADAPTER_CATALOG, getAdapter } from "../adapters/catalog";
 import { addPanelToBoard, newId, saveAppState, upsertSource } from "../lib/api";
 import { panelTitleFor, rollingLayoutFor, panelLayoutFor } from "../lib/panelLayout";
@@ -11,7 +11,9 @@ import {
   sourceHint,
 } from "../lib/sourceDraft";
 import { SOURCE_GROUP_ORDER, rollingPanelRefusal, sourceGroup } from "../lib/rolling";
+import { concealPenndotLogin, penndotServerConfigured, serverPenndotBlurb, usesPenndotAccount } from "../lib/penndotAccount";
 import { useSourceRefresh } from "../lib/sourceRefresh";
+import { isPiWebBuild } from "../lib/webUnlock";
 import type { AppState, Panel, SourceConfig } from "../types";
 import { SourceFields } from "./SourceFields";
 
@@ -89,7 +91,19 @@ export function PanelSettings({ state, onState }: Props) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error" | "warn"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [serverPenndot, setServerPenndot] = useState<boolean | null>(isPiWebBuild() ? null : false);
   const board = state.boards.find((item) => item.id === state.activeBoardId) ?? state.boards[0];
+
+  useEffect(() => {
+    if (!isPiWebBuild()) return;
+    let cancel = false;
+    void penndotServerConfigured().then((configured) => {
+      if (!cancel) setServerPenndot(configured);
+    });
+    return () => {
+      cancel = true;
+    };
+  }, []);
 
   function openNew(typeId: string) {
     setEditor({
@@ -472,8 +486,13 @@ export function PanelSettings({ state, onState }: Props) {
                 </summary>
                 {hint ? <p className="help">{hint}</p> : null}
                 <p style={{ margin: "8px 0", color: "var(--cc-text-muted)", fontSize: "0.85rem" }}>
-                  {adapter.description}
+                  {serverPenndot && usesPenndotAccount(member.typeId)
+                    ? serverPenndotBlurb(member.typeId, adapter.description)
+                    : adapter.description}
                 </p>
+                {serverPenndot && usesPenndotAccount(member.typeId) ? (
+                  <p className="help">This board uses the PennDOT account on the server.</p>
+                ) : null}
                 <SourceFields
                   adapter={adapter}
                   params={member.params}
@@ -481,6 +500,7 @@ export function PanelSettings({ state, onState }: Props) {
                   sources={state.sources}
                   busy={busy}
                   editing={Boolean(member.sourceId)}
+                  concealPenndotLogin={concealPenndotLogin(member.typeId, serverPenndot)}
                   onParams={(params) =>
                     setEditor((current) =>
                       current

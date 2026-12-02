@@ -6,7 +6,7 @@
 
 [`multi-user`](https://github.com/nlaero/CommandCenter/tree/multi-user) is the future server version, branched from `main`. A server there can run on this computer or on another machine. Shared caption memory belongs on that branch. `main` keeps caption fixes on this computer.
 
-Tauri 2 shell, React/TypeScript UI, config on disk. First launch is an empty board. You add panels from Settings. Live so far: weather (conditions + radar/satellite + local NWS alerts), NOAA space weather and aurora, traffic and road conditions for the region around a confirmed place, USGS earthquakes, news RSS, crime/incident open data, Broadcastify Feed Owner (personal feed status + archives), Broadcastify Calls, public cameras (search and recommendations), a private camera link, pasted image / video / HLS links, YouTube Live, a web scanner stream, X following (posts from accounts you follow), nearby public-safety alerts from online streams and audio inputs, and local audio captions from a jack or Bluetooth input. The same board also lists river stage, storm outlooks and reports, GOES-East lightning, a public agency feed you paste, transit alerts, flight restrictions, NRC event notices, the nearest EPA radiation station, Coast Guard spill calls, WHO disease notices, internet outages for the state, and home alarms on this network. Mounted source windows publish into the right-side alerts pane. X posts stay in their own panel. Headlines stay in the news panel.
+Tauri 2 shell, React/TypeScript UI, config on disk. First launch is an empty board. You add panels from Settings. Live so far: weather (conditions + radar/satellite + local NWS alerts), NOAA space weather and aurora, traffic and road conditions for the region around a confirmed place, PennDOT events (incidents, construction, and road closures, also shown on the traffic panel), USGS earthquakes, news RSS, crime/incident open data, Broadcastify Feed Owner (personal feed status + archives), Broadcastify Calls, public cameras (search and recommendations), a private camera link, pasted image / video / HLS links, YouTube Live, a web scanner stream, X following (posts from accounts you follow), nearby public-safety alerts from online streams and audio inputs, and local audio captions from a jack or Bluetooth input. The same board also lists river stage, storm outlooks and reports, GOES-East lightning, a public agency feed you paste, transit alerts, flight restrictions, NRC event notices, the nearest EPA radiation station, Coast Guard spill calls, WHO disease notices, internet outages for the state, and home alarms on this network. Mounted source windows publish into the right-side alerts pane. X posts stay in their own panel. Headlines stay in the news panel.
 
 Settings lists the panels already on the board. Each row can adjust that panel or delete it. New panel opens a grouped list of every source. After you pick one, you can make that panel rolling and add more sources, each with its own settings. A live picture or a live audio feed stays a single panel: the form warns and leaves it off the rotation. Weather stays a single panel too. The weather panel itself chooses which maps to show, how many are on screen, and whether those maps rotate.
 
@@ -112,14 +112,14 @@ Command Center will not save the source until that lookup returns a real place. 
 
 ## Traffic / road conditions
 
-One source, centered on the same confirmed place as weather. Distance defaults to 80 miles and can be set from 5 to 200. The map frames that circle, and monitoring uses the same distance. Selecting a row highlights it. The Region control puts the map back on that circle. A Cameras list and the camera marks on the map open PennDOT stills inside the same distance.
+One source, centered on the same confirmed place as weather. Distance defaults to 80 miles and can be set from 5 to 200. The map frames that circle, and monitoring uses the same distance. Selecting a row highlights it. The Region control puts the map back on that circle. Pennsylvania events from PennDOT's event feed are listed with the roads. A Cameras list and the camera marks on the map open public 511PA stills inside the same distance. Those stills do not use the event-feed account.
 
 A row that can change travel time (a closure, crash, lane restriction, meaningful delay, or an icy, snow-covered, or impassable road) also shows in the alerts pane while the window is on the board. Clear and wet road reports stay off the list. The map still draws when a feed is missing.
 
 | Region | Feed | Auth |
 |--------|------|------|
-| Pennsylvania | PennDOT RCRS live incidents and winter conditions (`gisdata.penndot.pa.gov`) | Free username and password, secrets `penndot.username` and `penndot.password` |
-| Pennsylvania cameras | 511PA stills (`www.511pa.com/map/Cctv/…`) | None. The still list does not use the incident username. |
+| Pennsylvania | PennDOT event feed: live events, planned events, and winter conditions (`eventsdata.dot.pa.gov`) | Username and password, secrets `penndot.username` and `penndot.password` |
+| Pennsylvania cameras | 511PA stills (`www.511pa.com/map/Cctv/…`) | None. The still list does not use the event-feed account. |
 | Maryland | CHART event and closure JSON (`chartexp1.sha.maryland.gov`) | None |
 | Iowa | [511ia](https://511ia.org/) ArcGIS events and road conditions | None |
 | British Columbia | [DriveBC Open511](https://api.open511.gov.bc.ca/events) | None. Open Government License - BC |
@@ -127,7 +127,13 @@ A row that can change travel time (a closure, crash, lane restriction, meaningfu
 
 The app asks a feed only when that circle meets the feed's coverage. A place with no free feed still shows the map, and the note says so. Credentials stay in the OS keyring. The basemap is Esri Dark Gray. Ohio's OHGO key is not on this source right now.
 
-**In the app:** Settings → Panels → Traffic / road conditions. Confirm a place the same way as weather. Set the distance. Save the PennDOT username and password only if this region reaches Pennsylvania and you want live incidents. Add panel. Open a camera from the Cameras list or from a mark on the map.
+**In the app:** Settings → Panels → Traffic / road conditions. Confirm a place the same way as weather. Set the distance. Save the PennDOT username and password only if this region reaches Pennsylvania and you want live incidents, construction, and road closures. On the Pi web board, Traffic uses the server account when `CC_PENNDOT_USERNAME` and `CC_PENNDOT_PASSWORD` are set, and the form does not ask for them. Add panel. Open a camera from the Cameras list or from a mark on the map.
+
+## PennDOT events
+
+The same Pennsylvania event feed, in its own panel. It lists incidents, construction, road closures, and winter road conditions inside the distance set on that panel. It does not list other states, and it does not open cameras. The username and password are the same OS keyring entries as Traffic (`penndot.username` and `penndot.password`). On the Pi web board those values stay in the server environment. See `deploy/pi-web/README.md`.
+
+**In the app:** Settings → Panels → PennDOT events. Confirm a place, set the distance, and save the PennDOT username and password if they are not already stored. On the Pi web board, this panel uses the same server account as Traffic when those environment variables are set, and the form does not ask for them. Add panel.
 
 ## PennDOT cameras
 

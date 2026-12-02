@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { trafficEventsToBoardAlerts } from "./boardAlerts.ts";
+import { concealPenndotLogin, isPenndotLoginField, serverPenndotBlurb } from "./penndotAccount.ts";
 import {
   collectTraffic,
   compassNetworks,
+  fetchPenndotEventPayload,
+  fetchTrafficPayload,
   feedsFor,
   milesBetween,
   regionBounds,
@@ -487,5 +490,225 @@ assert.equal(wide.traffic.cameras[0]?.id, "penndot-cam:100");
 assert.equal(wide.traffic.cameras[0]?.views[0]?.imageUrl, "https://www.511pa.com/map/Cctv/55");
 assert.match(wide.note, /opened from the list/);
 assert.ok(wide.attribution.includes("511PA cameras"));
+
+const liveShape = collectTraffic({
+  ...pennHills,
+  secrets: { penndotUser: "road", penndotPassword: "secret" },
+  only: "penndot",
+  cameras: false,
+  bodies: {
+    penndotEvents: {
+      json: {
+        values: [
+          {
+            eventID: 581,
+            eventType: "roadwork",
+            facility: "HITE RD",
+            direction: "eastbound",
+            fromLocLatLong: "40.566278,-79.795637",
+            toLocLatLong: "40.570501,-79.790632",
+            laneStatus: "Lane Restriction",
+            description: "Roadwork on HITE RD eastbound.",
+            lastUpdate: "2019-08-27 14:31:55",
+            actualDateTimeOpened: "",
+          },
+          {
+            eventID: 12,
+            eventType: "special event",
+            facility: "PA 28",
+            fromLocLatLong: "40.50,-79.90",
+            laneStatus: "Closed",
+            description: "Closed for an event.",
+          },
+          {
+            eventID: 13,
+            eventType: "other incident",
+            facility: "I-79",
+            fromLocLatLong: "40.48,-79.84",
+            laneStatus: "hauler restriction",
+            description: "Hauler restriction on I-79.",
+          },
+          {
+            eventID: 14,
+            eventType: "incident cleared",
+            facility: "US 22",
+            fromLocLatLong: "40.45,-79.80",
+            laneStatus: "open",
+            description: "Cleared",
+          },
+        ],
+      },
+    },
+    penndotPlanned: {
+      json: {
+        values: [
+          {
+            eventID: 581,
+            eventType: "roadwork",
+            facility: "HITE RD",
+            fromLocLatLong: "40.566278,-79.795637",
+            laneStatus: "Closed",
+            description: "Duplicate of the live event.",
+          },
+          {
+            eventID: 15,
+            eventType: "special event",
+            facility: "PA 8",
+            fromLocLatLong: "40.49,-79.86",
+            laneStatus: "Closed",
+            description: "Planned closure.",
+          },
+        ],
+      },
+    },
+    penndotWinter: {
+      json: {
+        values: [
+          {
+            roadSectionID: 4,
+            facility: "I-80",
+            condition: "Clear",
+            conditionID: 1,
+            fromLocLatLong: "40.50,-79.90",
+            toLocLatLong: "40.51,-79.88",
+          },
+          {
+            roadSectionID: 5,
+            facility: "I-79",
+            condition: "Snow Packed/Significant Snow Cover",
+            conditionID: 4,
+            fromLocLatLong: "40.52,-80.02",
+            toLocLatLong: "40.56,-80.08",
+          },
+        ],
+      },
+    },
+  },
+});
+const liveById = Object.fromEntries(liveShape.traffic.events.map((event) => [event.id, event]));
+assert.equal(liveById["penndot:581"]?.kind, "roadwork");
+assert.equal(liveById["penndot:581"]?.severity, "warn");
+assert.equal(liveShape.traffic.events.filter((event) => event.id === "penndot:581").length, 1);
+assert.equal(liveById["penndot:12"]?.kind, "closure");
+assert.equal(liveById["penndot:12"]?.severity, "alert");
+assert.equal(liveById["penndot:13"]?.affectsTravel, true);
+assert.equal(liveById["penndot:14"], undefined);
+assert.equal(liveById["penndot:15"]?.kind, "closure");
+assert.equal(liveById["penndot-winter:4"], undefined);
+assert.equal(liveById["penndot-winter:5"]?.severity, "alert");
+assert.equal(liveShape.traffic.routineOmitted, 1);
+assert.deepEqual(liveShape.traffic.cameras, []);
+assert.ok(!liveShape.traffic.feeds.some((feed) => feed.id === "ohgo"));
+
+const outside = await fetchPenndotEventPayload(
+  { lat: 39.74, lon: -104.99, label: "Denver" },
+  {},
+  80,
+  async () => {
+    throw new Error("should not fetch");
+  },
+);
+assert.match(outside.note, /does not reach Pennsylvania/);
+assert.equal(outside.traffic.events.length, 0);
+assert.equal(outside.traffic.cameras.length, 0);
+
+function headerAuth(init?: RequestInit): string {
+  const headers = init?.headers;
+  if (!headers || headers instanceof Headers || Array.isArray(headers)) return "";
+  const value = headers.authorization ?? headers.Authorization;
+  return typeof value === "string" ? value : "";
+}
+
+function jsonResponse(status: number, body: unknown, extra?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json", ...extra },
+  });
+}
+
+const missingAuth = () => new Response(null, { status: 401, headers: { "x-cc-auth": "missing" } });
+const refusedAuth = () => new Response(null, { status: 401 });
+const liveEventBody = {
+  values: [
+    {
+      eventID: 581,
+      eventType: "roadwork",
+      facility: "HITE RD",
+      fromLocLatLong: "40.566278,-79.795637",
+      laneStatus: "Lane Restriction",
+      description: "Roadwork on HITE RD.",
+    },
+  ],
+};
+
+function penndotGet(mode: "server" | "missing" | "saved" | "refused") {
+  const calls: Array<{ url: string; authorization: string }> = [];
+  const get = async (url: string, init?: RequestInit) => {
+    const authorization = headerAuth(init);
+    calls.push({ url, authorization });
+    if (url.startsWith("/proxy/511pa")) return jsonResponse(200, { data: [], recordsTotal: 0 });
+    if (mode === "server") return jsonResponse(200, liveEventBody);
+    if (mode === "missing") return missingAuth();
+    if (!authorization) return missingAuth();
+    if (mode === "refused") return refusedAuth();
+    return jsonResponse(200, liveEventBody);
+  };
+  return { get, calls };
+}
+
+const savedSecrets = { "penndot.username": "panel-user", "penndot.password": "panel-secret" };
+
+const serverHeld = penndotGet("server");
+const fromServer = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, serverHeld.get, true);
+assert.equal(fromServer.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "live");
+assert.ok(fromServer.traffic.events.some((event) => event.id === "penndot:581"));
+assert.ok(serverHeld.calls.every((call) => call.authorization === ""));
+assert.equal(serverHeld.calls.filter((call) => call.url.startsWith("/proxy/penndot/")).length, 3);
+assert.doesNotMatch(fromServer.note, /panel-secret/);
+
+const fallback = penndotGet("saved");
+const fromSaved = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, fallback.get, true);
+assert.equal(fromSaved.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "live");
+assert.ok(fromSaved.traffic.events.some((event) => event.id === "penndot:581"));
+const eventCalls = fallback.calls.filter((call) => call.url.startsWith("/proxy/penndot/"));
+assert.equal(eventCalls.length, 6);
+assert.ok(eventCalls.slice(0, 3).every((call) => call.authorization === ""));
+assert.ok(eventCalls.slice(3).every((call) => call.authorization.startsWith("Basic ")));
+assert.doesNotMatch(fromSaved.note, /panel-secret/);
+
+const noAccount = penndotGet("missing");
+const needsAccount = await fetchPenndotEventPayload(pennHills, {}, 80, noAccount.get, true);
+assert.equal(needsAccount.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "needs-credentials");
+assert.ok(noAccount.calls.every((call) => call.authorization === ""));
+assert.match(needsAccount.note, /PennDOT username/);
+
+const stillMissing = penndotGet("missing");
+const savedButMissing = await fetchTrafficPayload(pennHills, savedSecrets, stillMissing.get, 80, true);
+assert.equal(savedButMissing.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "needs-credentials");
+assert.equal(savedButMissing.traffic.feeds.find((feed) => feed.id === "penndot")?.status === "error", false);
+const missingCalls = stillMissing.calls.filter((call) => call.url.startsWith("/proxy/penndot/"));
+assert.equal(missingCalls.length, 6);
+assert.ok(missingCalls.slice(3).every((call) => call.authorization.startsWith("Basic ")));
+
+const rejected = penndotGet("refused");
+const refusedSaved = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, rejected.get, true);
+assert.equal(refusedSaved.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "error");
+assert.match(refusedSaved.traffic.feeds.find((feed) => feed.id === "penndot")?.detail ?? "", /refused/);
+assert.doesNotMatch(refusedSaved.note, /panel-secret/);
+
+const desktop = penndotGet("saved");
+const fromDesktop = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, desktop.get, false);
+assert.equal(fromDesktop.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "live");
+assert.ok(desktop.calls.every((call) => call.authorization.startsWith("Basic ")));
+assert.equal(desktop.calls.length, 3);
+
+assert.equal(concealPenndotLogin("traffic.roads", true), true);
+assert.equal(concealPenndotLogin("traffic.penndot", true), true);
+assert.equal(concealPenndotLogin("traffic.roads", null), true);
+assert.equal(concealPenndotLogin("traffic.roads", false), false);
+assert.equal(concealPenndotLogin("camera.penndot", true), false);
+assert.equal(isPenndotLoginField("secret:penndot.password"), true);
+assert.match(serverPenndotBlurb("traffic.roads", "fallback"), /account on this server/);
+assert.doesNotMatch(serverPenndotBlurb("traffic.penndot", "fallback"), /password/);
 
 console.log("traffic.test.ts ok");
