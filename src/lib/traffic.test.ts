@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { trafficEventsToBoardAlerts } from "./boardAlerts.ts";
 import { concealPenndotLogin, isPenndotLoginField, serverPenndotBlurb } from "./penndotAccount.ts";
 import {
+  activeTrafficEvents,
   arrivingCameraAlert,
   CAMERA_ALERT_MILES,
+  clearPenndotEventCache,
   collectTraffic,
   compassNetworks,
   fetchPenndotEventPayload,
@@ -37,6 +39,34 @@ function hoursAgoStamp(hours: number): string {
 }
 
 const recentPenndot = hoursAgoStamp(1);
+
+function easternDate(offsetDays: number): string {
+  const when = new Date(Date.now() + offsetDays * 24 * 60 * 60 * 1000);
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(when).map((part) => [part.type, part.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function recentAmPm(): string {
+  const when = new Date(Date.now() - 60 * 60 * 1000);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hourCycle: "h12",
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(when).map((part) => [part.type, part.value]));
+  const marker = (parts.dayPeriod ?? "AM").toUpperCase() === "PM" ? "PM" : "AM";
+  return `${Number(parts.month)}/${Number(parts.day)}/${parts.year} ${Number(parts.hour)}:${parts.minute} ${marker}`;
+}
 
 const pennHills = { lat: 40.475, lon: -79.835 };
 const pennBounds = regionBounds(pennHills.lat, pennHills.lon);
@@ -106,6 +136,7 @@ const penndot = collectTraffic({
             LaneStatus: "closed",
             Description: "Closure that is still active.",
             LastUpdate: "2019-08-27 14:31:55",
+            ActualDateTimeOpened: "",
           },
           {
             EventID: 18,
@@ -149,6 +180,7 @@ const penndot = collectTraffic({
             FromLocLatLong: "40.480000,-79.840000",
             LaneStatus: "shoulder closed",
             Description: "Disabled vehicle on the shoulder.",
+            LastUpdate: recentPenndot,
           },
         ],
       },
@@ -179,6 +211,23 @@ const penndot = collectTraffic({
             Condition: "Wet with Freezing Conditions",
             FromLocLatLong: "40.430000,-79.900000",
             ToLocLatLong: "40.440000,-79.880000",
+            LastUpdate: recentPenndot,
+          },
+          {
+            RoadSectionID: 6,
+            Facility: "PA 8",
+            Condition: "Icy",
+            FromLocLatLong: "40.455000,-79.810000",
+            ToLocLatLong: "40.460000,-79.800000",
+            LastUpdate: "04/10/2016 08:21 AM",
+          },
+          {
+            RoadSectionID: 7,
+            Facility: "PA 380",
+            Condition: "Snow Covered",
+            FromLocLatLong: "40.465000,-79.815000",
+            ToLocLatLong: "40.468000,-79.810000",
+            LastUpdate: recentAmPm(),
           },
         ],
       },
@@ -204,6 +253,34 @@ const penndot = collectTraffic({
             LaneStatus: "Closed",
             Description: "Planned closure that is still listed.",
             LastUpdate: "2019-08-27 14:31:55",
+          },
+          {
+            EventID: 22,
+            EventType: "special event",
+            Facility: "Butler St",
+            FromLocLatLong: "40.485000,-79.845000",
+            LaneStatus: "Closed",
+            Description: "Closure whose plan includes today.",
+            LastUpdate: "2019-08-27 14:31:55",
+            EventRepetitionDetails: {
+              StartDate: easternDate(-1),
+              EndDate: easternDate(1),
+              Occurs: "daily",
+            },
+          },
+          {
+            EventID: 23,
+            EventType: "special event",
+            Facility: "Frankstown Rd",
+            FromLocLatLong: "40.475000,-79.850000",
+            LaneStatus: "Closed",
+            Description: "Plan that already ended.",
+            LastUpdate: recentPenndot,
+            EventRepetitionDetails: {
+              StartDate: "2016-09-01",
+              EndDate: "2016-09-04",
+              Occurs: "daily",
+            },
           },
         ],
       },
@@ -273,12 +350,15 @@ assert.equal(byId["penndot:11"]?.affectsTravel, false);
 assert.equal(byId["penndot:16"], undefined);
 assert.equal(byId["penndot:17"]?.kind, "closure");
 assert.equal(byId["penndot:18"], undefined);
-assert.equal(byId["penndot:19"]?.affectsTravel, true);
+assert.equal(byId["penndot:19"], undefined);
 assert.equal(byId["penndot:20"], undefined);
-assert.equal(byId["penndot:21"]?.kind, "closure");
-assert.equal(byId["penndot-winter:2"]?.severity, "alert");
-assert.equal(byId["penndot-winter:2"]?.kind, "condition");
+assert.equal(byId["penndot:21"], undefined);
+assert.equal(byId["penndot:22"]?.kind, "closure");
+assert.equal(byId["penndot:23"], undefined);
+assert.equal(byId["penndot-winter:2"], undefined);
 assert.equal(byId["penndot-winter:3"]?.severity, "warn");
+assert.equal(byId["penndot-winter:6"], undefined);
+assert.equal(byId["penndot-winter:7"]?.severity, "warn");
 assert.equal(byId["ohgo:oh-1"]?.affectsTravel, true);
 assert.equal(byId["ohgo:oh-far"], undefined);
 assert.equal(byId["ohgo-delay:delay-1"]?.severity, "alert");
@@ -296,7 +376,11 @@ const alerts = trafficEventsToBoardAlerts({
 });
 assert.ok(alerts.some((alert) => alert.id === "src::penndot:581"));
 assert.ok(alerts.some((alert) => alert.id === "src::penndot:17"));
-assert.ok(alerts.some((alert) => alert.id === "src::penndot:21"));
+assert.ok(alerts.some((alert) => alert.id === "src::penndot:22"));
+assert.ok(!alerts.some((alert) => alert.id === "src::penndot:21"));
+assert.ok(!alerts.some((alert) => alert.id === "src::penndot:19"));
+assert.ok(!alerts.some((alert) => alert.id === "src::penndot-winter:2"));
+assert.ok(!alerts.some((alert) => alert.id === "src::penndot-winter:6"));
 assert.ok(alerts.some((alert) => alert.id === "src::ohgo-delay:delay-1" && alert.severity === "alert"));
 assert.ok(!alerts.some((alert) => alert.id === "src::penndot:11"));
 assert.ok(!alerts.some((alert) => alert.id === "src::penndot:16"));
@@ -556,6 +640,7 @@ const nearEvent = {
   FromLocLatLong: "40.566278,-79.795637",
   LaneStatus: "lane restriction",
   Description: "Roadwork on HITE RD.",
+  LastUpdate: recentPenndot,
 };
 const farEvent = {
   EventID: 9,
@@ -564,6 +649,7 @@ const farEvent = {
   FromLocLatLong: "41.900000,-77.000000",
   LaneStatus: "closed",
   Description: "Too far east to be in a short radius.",
+  ActualDateTimeOpened: "",
 };
 const tight = collectTraffic({
   ...pennHills,
@@ -641,6 +727,7 @@ const liveShape = collectTraffic({
             fromLocLatLong: "40.50,-79.90",
             laneStatus: "Closed",
             description: "Closed for an event.",
+            actualDateTimeOpened: "",
           },
           {
             eventID: 13,
@@ -649,6 +736,7 @@ const liveShape = collectTraffic({
             fromLocLatLong: "40.48,-79.84",
             laneStatus: "hauler restriction",
             description: "Hauler restriction on I-79.",
+            lastUpdate: recentPenndot,
           },
           {
             eventID: 14,
@@ -679,6 +767,7 @@ const liveShape = collectTraffic({
             fromLocLatLong: "40.49,-79.86",
             laneStatus: "Closed",
             description: "Planned closure.",
+            lastUpdate: recentPenndot,
           },
         ],
       },
@@ -701,6 +790,7 @@ const liveShape = collectTraffic({
             conditionID: 4,
             fromLocLatLong: "40.52,-80.02",
             toLocLatLong: "40.56,-80.08",
+            lastUpdate: recentPenndot,
           },
         ],
       },
@@ -759,11 +849,13 @@ const liveEventBody = {
       fromLocLatLong: "40.566278,-79.795637",
       laneStatus: "Lane Restriction",
       description: "Roadwork on HITE RD.",
+      lastUpdate: recentPenndot,
     },
   ],
 };
 
 function penndotGet(mode: "server" | "missing" | "saved" | "refused") {
+  clearPenndotEventCache();
   const calls: Array<{ url: string; authorization: string }> = [];
   const get = async (url: string, init?: RequestInit) => {
     const authorization = headerAuth(init);
@@ -823,6 +915,76 @@ const fromDesktop = await fetchPenndotEventPayload(pennHills, savedSecrets, 80, 
 assert.equal(fromDesktop.traffic.feeds.find((feed) => feed.id === "penndot")?.status, "live");
 assert.ok(desktop.calls.every((call) => call.authorization.startsWith("Basic ")));
 assert.equal(desktop.calls.length, 3);
+
+clearPenndotEventCache();
+let cachedHits = 0;
+const cachedGet = async (url: string) => {
+  cachedHits += 1;
+  if (url.startsWith("/proxy/511pa")) return jsonResponse(200, { data: [], recordsTotal: 0 });
+  return jsonResponse(200, liveEventBody);
+};
+await fetchPenndotEventPayload(pennHills, savedSecrets, 80, cachedGet, false);
+const afterFirstFetch = cachedHits;
+await fetchPenndotEventPayload(pennHills, savedSecrets, 80, cachedGet, false);
+assert.equal(cachedHits, afterFirstFetch);
+
+const held: TrafficEvent[] = [
+  {
+    id: "penndot:old",
+    title: "Old crash",
+    kind: "incident",
+    severity: "warn",
+    affectsTravel: true,
+    lat: pennHills.lat,
+    lon: pennHills.lon,
+    updatedAt: "2019-08-27 14:31:55",
+    feedName: "PennDOT 511",
+  },
+  {
+    id: "penndot:none",
+    title: "Undated",
+    kind: "incident",
+    severity: "warn",
+    affectsTravel: true,
+    lat: pennHills.lat,
+    lon: pennHills.lon,
+    feedName: "PennDOT 511",
+  },
+  {
+    id: "penndot:closed",
+    title: "Still closed",
+    kind: "closure",
+    severity: "alert",
+    affectsTravel: true,
+    lat: pennHills.lat,
+    lon: pennHills.lon,
+    updatedAt: "2019-08-27 14:31:55",
+    feedName: "PennDOT 511",
+  },
+  {
+    id: "penndot:fresh",
+    title: "Fresh crash",
+    kind: "incident",
+    severity: "warn",
+    affectsTravel: true,
+    lat: pennHills.lat,
+    lon: pennHills.lon,
+    updatedAt: recentPenndot,
+    feedName: "PennDOT 511",
+  },
+  {
+    id: "ohgo:1",
+    title: "Ohio",
+    kind: "incident",
+    severity: "warn",
+    affectsTravel: true,
+    lat: pennHills.lat,
+    lon: pennHills.lon,
+    feedName: "OHGO",
+  },
+];
+const stillShowing = activeTrafficEvents(held).map((event) => event.id);
+assert.deepEqual(stillShowing, ["penndot:closed", "penndot:fresh", "ohgo:1"]);
 
 assert.equal(concealPenndotLogin("traffic.roads", true), true);
 assert.equal(concealPenndotLogin("traffic.penndot", true), true);

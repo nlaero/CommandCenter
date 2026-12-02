@@ -3,12 +3,13 @@
 //! Classification stays aligned with `src/lib/traffic.ts`.
 
 use crate::config::SourceConfig;
-use chrono::Datelike;
+use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
 use std::f64::consts::PI;
 use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 
 const REGION_MILES: f64 = 80.0;
@@ -205,6 +206,7 @@ struct Collected {
 pub fn fetch(
     source: &SourceConfig,
     secrets: &std::collections::BTreeMap<String, String>,
+    include_cameras: bool,
 ) -> Result<FetchResult, super::SourceError> {
     let (lat, lon) = crate::location::lookup_coords(&source.params, "lat", "lon").ok_or_else(|| {
         super::SourceError::Message("Confirm a location before traffic can load.".into())
@@ -227,54 +229,90 @@ pub fn fetch(
     let mut penndot_events = None;
     let mut penndot_planned = None;
     let mut penndot_winter = None;
-    let mut penndot_cameras = None;
-    let mut chart_events = None;
-    let mut chart_closures = None;
-    let mut iowa_events = None;
-    let mut iowa_conditions = None;
-    let mut open511 = None;
-    let mut compass = None;
 
-    if needed.contains(&FeedId::Penndot) {
-        if let (Some(user), Some(pass)) = (user.as_deref(), pass.as_deref()) {
-            let loaded = load_penndot_events(&client, user, pass);
-            penndot_events = Some(loaded.events);
-            penndot_planned = Some(loaded.planned);
-            penndot_winter = Some(loaded.winter);
-        }
-        penndot_cameras = Some(load_penndot_cameras(&client));
-    }
-    if needed.contains(&FeedId::Chart) {
-        chart_events = Some(get_json(&client, CHART_EVENTS, Auth::None));
-        chart_closures = Some(get_json(&client, CHART_CLOSURES, Auth::None));
-    }
-    if needed.contains(&FeedId::Iowa) {
-        iowa_events = Some(get_json(&client, &iowa_url(IOWA_EVENTS, &bounds), Auth::None));
-        iowa_conditions = Some(get_json(&client, &iowa_url(IOWA_ROADS, &bounds), Auth::None));
-    }
-    if needed.contains(&FeedId::Open511) {
-        let url = format!(
-            "{OPEN511}?status=ACTIVE&limit=500&bbox={},{},{},{}",
-            bounds.west, bounds.south, bounds.east, bounds.north
-        );
-        open511 = Some(get_json(&client, &url, Auth::None));
-    }
-    if needed.contains(&FeedId::Compass) {
-        let mut chunks = Vec::new();
-        let mut error = None;
-        for network in compass_networks(&bounds) {
-            let url = format!("{COMPASS}?networks={network}&dataTypes=incidentData");
-            match get_text(&client, &url) {
-                Ok(text) => chunks.push(text),
-                Err(err) => error = Some(err),
+    let want_penndot = needed.contains(&FeedId::Penndot);
+    let want_chart = needed.contains(&FeedId::Chart);
+    let want_iowa = needed.contains(&FeedId::Iowa);
+    let want_open511 = needed.contains(&FeedId::Open511);
+    let want_compass = needed.contains(&FeedId::Compass);
+    let iowa_events_url = iowa_url(IOWA_EVENTS, &bounds);
+    let iowa_roads_url = iowa_url(IOWA_ROADS, &bounds);
+    let open511_url = format!(
+        "{OPEN511}?status=ACTIVE&limit=500&bbox={},{},{},{}",
+        bounds.west, bounds.south, bounds.east, bounds.north
+    );
+    let compass_names = compass_networks(&bounds);
+    let user_owned = user.clone();
+    let pass_owned = pass.clone();
+    let (
+        loaded_penndot,
+        loaded_cameras,
+        loaded_chart_events,
+        loaded_chart_closures,
+        loaded_iowa_events,
+        loaded_iowa_conditions,
+        loaded_open511,
+        loaded_compass,
+    ) = thread::scope(|scope| {
+        let events_handle = scope.spawn(|| {
+            match (user_owned.as_deref(), pass_owned.as_deref()) {
+                (Some(user), Some(pass)) if want_penndot => {
+                    Some(load_penndot_events(&client, user, pass))
+                }
+                _ => None,
             }
-        }
-        compass = Some(if chunks.is_empty() {
-            Err(error.unwrap_or_else(|| "did not respond.".into()))
-        } else {
-            Ok(chunks.join("\n"))
         });
+        let cameras_handle = if want_penndot && include_cameras {
+            Some(scope.spawn(|| load_penndot_cameras(&client)))
+        } else {
+            None
+        };
+        let chart_events_handle = want_chart.then(|| scope.spawn(|| get_json(&client, CHART_EVENTS, Auth::None)));
+        let chart_closures_handle = want_chart.then(|| scope.spawn(|| get_json(&client, CHART_CLOSURES, Auth::None)));
+        let iowa_events_handle = want_iowa.then(|| scope.spawn(|| get_json(&client, &iowa_events_url, Auth::None)));
+        let iowa_conditions_handle = want_iowa.then(|| scope.spawn(|| get_json(&client, &iowa_roads_url, Auth::None)));
+        let open511_handle = want_open511.then(|| scope.spawn(|| get_json(&client, &open511_url, Auth::None)));
+        let compass_handle = want_compass.then(|| {
+            scope.spawn(|| {
+                let mut chunks = Vec::new();
+                let mut error = None;
+                for network in &compass_names {
+                    let url = format!("{COMPASS}?networks={network}&dataTypes=incidentData");
+                    match get_text(&client, &url) {
+                        Ok(text) => chunks.push(text),
+                        Err(err) => error = Some(err),
+                    }
+                }
+                if chunks.is_empty() {
+                    Err(error.unwrap_or_else(|| "did not respond.".into()))
+                } else {
+                    Ok(chunks.join("\n"))
+                }
+            })
+        });
+        (
+            events_handle.join().unwrap_or(None),
+            cameras_handle.map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into()))),
+            chart_events_handle.map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into()))),
+            chart_closures_handle.map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into()))),
+            iowa_events_handle.map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into()))),
+            iowa_conditions_handle.map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into()))),
+            open511_handle.map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into()))),
+            compass_handle.map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into()))),
+        )
+    });
+    if let Some(loaded) = loaded_penndot {
+        penndot_events = Some(loaded.events);
+        penndot_planned = Some(loaded.planned);
+        penndot_winter = Some(loaded.winter);
     }
+    let penndot_cameras = loaded_cameras;
+    let chart_events = loaded_chart_events;
+    let chart_closures = loaded_chart_closures;
+    let iowa_events = loaded_iowa_events;
+    let iowa_conditions = loaded_iowa_conditions;
+    let open511 = loaded_open511;
+    let compass = loaded_compass;
 
     let collected = collect_traffic(CollectArgs {
         lat,
@@ -683,10 +721,7 @@ const PENNDOT_EVENT_MS: i64 = 24 * 60 * 60 * 1000;
 fn penndot_event(row: &Value, lat: f64, lon: f64) -> Option<TrafficEvent> {
     let lane = pd_field(row, "LaneStatus").unwrap_or_default().to_ascii_lowercase();
     let kind_name = pd_field(row, "EventType").unwrap_or_default().to_ascii_lowercase();
-    if penndot_cleared(row, &lane, &kind_name) {
-        return None;
-    }
-    if !penndot_active_closure(&lane, &kind_name) && !penndot_current(row) {
+    if !penndot_listed(row, &lane, &kind_name) {
         return None;
     }
     let from = lat_lon_pair(pd_raw(row, "FromLocLatLong"));
@@ -778,7 +813,11 @@ fn winter_event(row: &Value, lat: f64, lon: f64) -> Winter {
     };
     match winter_rank(&condition) {
         Rank::Routine => Winter::Routine,
-        rank => Winter::Event(make_event(TrafficEvent {
+        rank => {
+        if !penndot_current(row) {
+            return Winter::Outside;
+        }
+        Winter::Event(make_event(TrafficEvent {
             id: format!(
                 "penndot-winter:{}",
                 pd_field(row, "RoadSectionID").unwrap_or_else(|| format!("{},{}", point.0, point.1))
@@ -801,7 +840,8 @@ fn winter_event(row: &Value, lat: f64, lon: f64) -> Winter {
             updated_at: pd_field(row, "LastUpdate"),
             detail_url: Some("https://www.511pa.com/".into()),
             feed_name: FeedId::Penndot.name().into(),
-        })),
+        }))
+        }
     }
 }
 
@@ -1484,26 +1524,161 @@ fn lat_lon_fields(row: &Value) -> Option<(f64, f64)> {
     if in_world(lat, lon) { Some((lat, lon)) } else { None }
 }
 
-/// Live and planned rows older than a day leave the list.
-/// An active closure stays until the feed stops reporting it.
-/// A row with no usable time stays, rather than being hidden.
+/// Alerts and incidents stay when they were touched in the last day.
+/// A row with no usable time is not treated as active.
 fn penndot_current(row: &Value) -> bool {
     let now = chrono::Utc::now().timestamp_millis();
-    let mut newest: Option<i64> = None;
-    for name in ["LastUpdate", "DateTimeVerified", "CreateTime"] {
-        let Some(raw) = pd_field(row, name) else { continue };
-        let Some(ms) = parse_penndot_time(&raw) else { continue };
-        newest = Some(newest.map(|kept| kept.max(ms)).unwrap_or(ms));
-    }
-    match newest {
-        None => true,
-        Some(ms) if ms > now => true,
+    let touched = newest_penndot_time(row, &["LastUpdate", "DateTimeVerified", "CreateTime"]);
+    let when = touched.or_else(|| newest_penndot_time(row, &["DateTimeEventOccurs", "DateTimeNotified"]));
+    match when {
+        None => false,
+        Some(ms) if ms > now => ms - now <= PENNDOT_EVENT_MS,
         Some(ms) => now - ms <= PENNDOT_EVENT_MS,
     }
 }
 
+fn newest_penndot_time(row: &Value, names: &[&str]) -> Option<i64> {
+    let mut newest: Option<i64> = None;
+    for name in names {
+        let Some(raw) = pd_field(row, name) else { continue };
+        let Some(ms) = parse_penndot_time(&raw) else { continue };
+        newest = Some(newest.map(|kept| kept.max(ms)).unwrap_or(ms));
+    }
+    newest
+}
+
 fn penndot_active_closure(lane: &str, kind_name: &str) -> bool {
     matches!(lane, "closed" | "ramp closure" | "no entry access") || kind_name == "bridge outage"
+}
+
+/// The live feed includes these keys. A planned row does not, even when its lane is closed.
+fn penndot_live_row(row: &Value) -> bool {
+    pd_raw(row, "ActualDateTimeOpened").is_some() || pd_raw(row, "DateTimeVerified").is_some()
+}
+
+fn repetition<'a>(row: &'a Value) -> Option<&'a Value> {
+    pd_raw(row, "EventRepetitionDetails").filter(|value| value.is_object())
+}
+
+fn schedule_ended(row: &Value, now: i64) -> bool {
+    let Some(rep) = repetition(row) else { return false };
+    let Some(raw) = pd_field(rep, "EndDate") else { return false };
+    if raw.eq_ignore_ascii_case("n/a") {
+        return false;
+    }
+    let Some(end) = parse_penndot_time(&raw) else { return false };
+    let until = if date_only(&raw) { end + PENNDOT_EVENT_MS - 1 } else { end };
+    until < now
+}
+
+fn schedule_includes_now(row: &Value, now: i64) -> bool {
+    let Some(rep) = repetition(row) else { return false };
+    let Some(start_raw) = pd_field(rep, "StartDate") else { return false };
+    let Some(end_raw) = pd_field(rep, "EndDate") else { return false };
+    if start_raw.eq_ignore_ascii_case("n/a") || end_raw.eq_ignore_ascii_case("n/a") {
+        return false;
+    }
+    let (Some(start), Some(end)) = (parse_penndot_time(&start_raw), parse_penndot_time(&end_raw)) else {
+        return false;
+    };
+    let until = if date_only(&end_raw) { end + PENNDOT_EVENT_MS - 1 } else { end };
+    if now < start || now > until {
+        return false;
+    }
+    if let Some(occurs) = pd_field(rep, "Occurs") {
+        if !occurs_today(&occurs, now) {
+            return false;
+        }
+    }
+    let start_min = pd_field(rep, "DailyStartTime").as_deref().and_then(clock_minutes);
+    let end_min = pd_field(rep, "DailyEndTime").as_deref().and_then(clock_minutes);
+    let (Some(start_min), Some(end_min)) = (start_min, end_min) else { return true };
+    let Some(minute) = eastern_minute(now) else { return true };
+    if end_min >= start_min { minute >= start_min && minute <= end_min } else { minute >= start_min || minute <= end_min }
+}
+
+fn occurs_today(occurs: &str, now: i64) -> bool {
+    let value = occurs.trim().to_ascii_lowercase();
+    if value.is_empty() || value == "n/a" || value == "daily" {
+        return true;
+    }
+    let Some(weekday) = eastern_weekday(now) else { return true };
+    let name = match weekday {
+        chrono::Weekday::Mon => "monday",
+        chrono::Weekday::Tue => "tuesday",
+        chrono::Weekday::Wed => "wednesday",
+        chrono::Weekday::Thu => "thursday",
+        chrono::Weekday::Fri => "friday",
+        chrono::Weekday::Sat => "saturday",
+        chrono::Weekday::Sun => "sunday",
+    };
+    if value == "weekdays" {
+        return name != "saturday" && name != "sunday";
+    }
+    if value == "weekends" {
+        return name == "saturday" || name == "sunday";
+    }
+    value.contains(name)
+}
+
+fn eastern_weekday(now_ms: i64) -> Option<chrono::Weekday> {
+    let utc = chrono::DateTime::from_timestamp_millis(now_ms)?;
+    let offset = if eastern_is_dst(utc.year(), utc.month(), utc.day()) { 4 } else { 5 };
+    Some((utc - chrono::Duration::hours(offset)).weekday())
+}
+
+fn eastern_minute(now_ms: i64) -> Option<u32> {
+    let utc = chrono::DateTime::from_timestamp_millis(now_ms)?;
+    let offset = if eastern_is_dst(utc.year(), utc.month(), utc.day()) { 4 } else { 5 };
+    let eastern = utc - chrono::Duration::hours(offset);
+    Some(eastern.hour() * 60 + eastern.minute())
+}
+
+fn clock_minutes(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("n/a") {
+        return None;
+    }
+    let mut parts = text.split_whitespace();
+    let clock = parts.next()?;
+    let marker = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut clock_parts = clock.split(':');
+    let mut hour: u32 = clock_parts.next()?.parse().ok()?;
+    let minute: u32 = clock_parts.next()?.parse().ok()?;
+    if clock_parts.next().is_some() || minute > 59 {
+        return None;
+    }
+    if let Some(marker) = marker {
+        if marker.eq_ignore_ascii_case("pm") {
+            if hour < 12 { hour += 12; }
+        } else if marker.eq_ignore_ascii_case("am") {
+            if hour == 12 { hour = 0; }
+        } else {
+            return None;
+        }
+    }
+    if hour > 23 { return None; }
+    Some(hour * 60 + minute)
+}
+
+fn date_only(raw: &str) -> bool {
+    let text = raw.trim();
+    !text.contains(':') && (text.len() == 10 || text.contains('/'))
+}
+
+/// Keep an alert or incident that is still active, or a road the feed still reports closed.
+fn penndot_listed(row: &Value, lane: &str, kind_name: &str) -> bool {
+    let now = chrono::Utc::now().timestamp_millis();
+    if penndot_cleared(row, lane, kind_name) || schedule_ended(row, now) {
+        return false;
+    }
+    if penndot_active_closure(lane, kind_name) && (penndot_live_row(row) || schedule_includes_now(row, now)) {
+        return true;
+    }
+    penndot_current(row)
 }
 
 /// The feed marks a cleared alert or incident. A closed road is not this.
@@ -1522,6 +1697,10 @@ fn penndot_cleared(row: &Value, lane: &str, kind_name: &str) -> bool {
         || status.contains("expired")
         || status.contains("resolved")
         || status.contains("inactive")
+        || status.contains("completed")
+        || status.contains("ended")
+        || status.contains("archived")
+        || status.contains("lifted")
 }
 
 fn eastern_is_dst(year: i32, month: u32, day: u32) -> bool {
@@ -1544,19 +1723,74 @@ fn nth_sunday(year: i32, month: u32, n: u32) -> u32 {
 
 fn parse_penndot_time(value: &str) -> Option<i64> {
     let text = value.trim();
-    if text.is_empty() {
+    if text.is_empty() || text.eq_ignore_ascii_case("n/a") || text.eq_ignore_ascii_case("na") {
         return None;
     }
     if let Ok(when) = chrono::DateTime::parse_from_rfc3339(text) {
         return Some(when.timestamp_millis());
     }
+    if let Some(ms) = parse_slash_date(text) {
+        return Some(ms);
+    }
     let normalized = text.replace('T', " ");
     let naive = chrono::NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M"))
-        .ok()?;
+        .ok()
+        .or_else(|| chrono::NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M").ok())
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(normalized.trim(), "%Y-%m-%d")
+                .ok()
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+        })?;
+    eastern_millis(naive)
+}
+
+fn eastern_millis(naive: chrono::NaiveDateTime) -> Option<i64> {
     let date = naive.date();
     let offset_hours = if eastern_is_dst(date.year(), date.month(), date.day()) { 4 } else { 5 };
     Some((naive.and_utc() + chrono::Duration::hours(offset_hours)).timestamp_millis())
+}
+
+/// `M/D/YYYY`, with an optional `h:mm AM` clock. Winter conditions use that form.
+fn parse_slash_date(text: &str) -> Option<i64> {
+    let mut parts = text.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next();
+    let marker = parts.next();
+    if parts.next().is_some() || !date.contains('/') {
+        return None;
+    }
+    let mut date_parts = date.split('/');
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    let year: i32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() {
+        return None;
+    }
+    let (mut hour, minute, second) = if let Some(time) = time {
+        let mut clock = time.split(':');
+        let hour: u32 = clock.next()?.parse().ok()?;
+        let minute: u32 = clock.next()?.parse().ok()?;
+        let second: u32 = clock.next().unwrap_or("0").parse().ok()?;
+        if clock.next().is_some() {
+            return None;
+        }
+        (hour, minute, second)
+    } else {
+        (0, 0, 0)
+    };
+    if let Some(marker) = marker {
+        if marker.eq_ignore_ascii_case("pm") {
+            if hour < 12 { hour += 12; }
+        } else if marker.eq_ignore_ascii_case("am") {
+            if hour == 12 { hour = 0; }
+        } else {
+            return None;
+        }
+    } else if time.is_some() {
+        return None;
+    }
+    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, minute, second)?;
+    eastern_millis(naive)
 }
 
 fn pd_field(row: &Value, name: &str) -> Option<String> {
@@ -1579,12 +1813,73 @@ struct PenndotBodies {
     winter: Result<Value, String>,
 }
 
-fn load_penndot_events(client: &reqwest::blocking::Client, user: &str, pass: &str) -> PenndotBodies {
-    PenndotBodies {
-        events: get_json(client, PENNDOT_LIVE, Auth::Basic { user, pass }),
-        planned: get_json(client, PENNDOT_PLANNED, Auth::Basic { user, pass }),
-        winter: get_json(client, PENNDOT_WINTER, Auth::Basic { user, pass }),
+const EVENT_CACHE_TTL: Duration = Duration::from_secs(20);
+
+struct EventCache {
+    at: Instant,
+    key: u64,
+    events: Result<Value, String>,
+    planned: Result<Value, String>,
+    winter: Result<Value, String>,
+}
+
+static EVENT_CACHE: Mutex<Option<EventCache>> = Mutex::new(None);
+
+fn auth_key(user: &str, pass: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in user.bytes().chain(std::iter::once(0u8)).chain(pass.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
+    hash
+}
+
+fn load_penndot_events(client: &reqwest::blocking::Client, user: &str, pass: &str) -> PenndotBodies {
+    let key = auth_key(user, pass);
+    if let Ok(guard) = EVENT_CACHE.lock() {
+        if let Some(cache) = guard.as_ref() {
+            if cache.key == key && cache.at.elapsed() < EVENT_CACHE_TTL {
+                return PenndotBodies {
+                    events: cache.events.clone(),
+                    planned: cache.planned.clone(),
+                    winter: cache.winter.clone(),
+                };
+            }
+        }
+    }
+    let user_live = user.to_string();
+    let pass_live = pass.to_string();
+    let user_planned = user.to_string();
+    let pass_planned = pass.to_string();
+    let user_winter = user.to_string();
+    let pass_winter = pass.to_string();
+    let bodies = thread::scope(|scope| {
+        let live = scope.spawn(|| get_json(client, PENNDOT_LIVE, Auth::Basic { user: &user_live, pass: &pass_live }));
+        let planned = scope.spawn(|| {
+            get_json(client, PENNDOT_PLANNED, Auth::Basic { user: &user_planned, pass: &pass_planned })
+        });
+        let winter = scope.spawn(|| {
+            get_json(client, PENNDOT_WINTER, Auth::Basic { user: &user_winter, pass: &pass_winter })
+        });
+        PenndotBodies {
+            events: live.join().unwrap_or_else(|_| Err("did not respond.".into())),
+            planned: planned.join().unwrap_or_else(|_| Err("did not respond.".into())),
+            winter: winter.join().unwrap_or_else(|_| Err("did not respond.".into())),
+        }
+    });
+    let failed = bodies.events.is_err() && bodies.planned.is_err() && bodies.winter.is_err();
+    if !failed {
+        if let Ok(mut guard) = EVENT_CACHE.lock() {
+            *guard = Some(EventCache {
+                at: Instant::now(),
+                key,
+                events: bodies.events.clone(),
+                planned: bodies.planned.clone(),
+                winter: bodies.winter.clone(),
+            });
+        }
+    }
+    bodies
 }
 
 fn empty_traffic(lat: f64, lon: f64, label: Option<String>, radius_mi: f64, bounds: Box) -> TrafficPayload {
@@ -1915,14 +2210,33 @@ fn load_penndot_cameras(client: &reqwest::blocking::Client) -> Result<Value, Str
         .ok_or_else(|| "returned data this app could not read.".to_string())?;
     let total = first.get("recordsTotal").and_then(num_of).unwrap_or(rows.len() as f64) as usize;
     let mut records = rows;
+    let mut starts = Vec::new();
     let mut start = CAMERA_PAGE;
     while start < total && start < 2000 {
-        if let Ok(page) = get_camera_page(client, start) {
-            if let Some(data) = page.get("data").and_then(Value::as_array) {
-                records.extend(data.iter().cloned());
+        starts.push(start);
+        start += CAMERA_PAGE;
+    }
+    for chunk in starts.chunks(4) {
+        let pages = thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|page_start| {
+                    let page_start = *page_start;
+                    scope.spawn(move || get_camera_page(client, page_start))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_else(|_| Err("did not respond.".into())))
+                .collect::<Vec<_>>()
+        });
+        for page in pages {
+            if let Ok(page) = page {
+                if let Some(data) = page.get("data").and_then(Value::as_array) {
+                    records.extend(data.iter().cloned());
+                }
             }
         }
-        start += CAMERA_PAGE;
     }
     if let Ok(mut guard) = CAMERA_RECORDS.lock() {
         *guard = Some((Instant::now(), records.clone()));
@@ -2106,12 +2420,13 @@ mod tests {
             {"EventID": 581, "EventType": "roadwork", "Facility": "HITE RD", "Direction": "eastbound", "FromLocLatLong": "40.566278,-79.795637", "ToLocLatLong": "40.570501,-79.790632", "LaneStatus": "lane restriction", "Description": "Roadwork on HITE RD eastbound. There is a lane restriction.", "LastUpdate": recent_penndot_stamp(), "ActualDateTimeOpened": ""},
             {"EventID": 9, "EventType": "crash", "Facility": "I-76", "FromLocLatLong": "41.900000,-77.000000", "LaneStatus": "closed", "Description": "Too far"},
             {"EventID": 10, "EventType": "crash", "Facility": "US 22", "FromLocLatLong": "40.450000,-79.800000", "LaneStatus": "open", "ActualDateTimeOpened": "2019-08-27 15:00:00", "Description": "Reopened"},
-            {"EventID": 11, "EventType": "disabled vehicle", "Facility": "PA 8", "FromLocLatLong": "40.480000,-79.840000", "LaneStatus": "shoulder closed", "Description": "Disabled vehicle on the shoulder."}
+            {"EventID": 11, "EventType": "disabled vehicle", "Facility": "PA 8", "FromLocLatLong": "40.480000,-79.840000", "LaneStatus": "shoulder closed", "Description": "Disabled vehicle on the shoulder.", "LastUpdate": recent_penndot_stamp()}
         ]});
+        let recent = recent_penndot_stamp();
         let winter = json!({"Values": [
             {"RoadSectionID": 1, "Facility": "I-376", "Condition": "Clear", "FromLocLatLong": "40.470000,-79.850000", "ToLocLatLong": "40.490000,-79.820000"},
-            {"RoadSectionID": 2, "Facility": "I-79", "Condition": "Icy", "FromLocLatLong": "40.520000,-80.020000", "ToLocLatLong": "40.560000,-80.080000"},
-            {"RoadSectionID": 3, "Facility": "US 30", "Condition": "Wet with Freezing Conditions", "FromLocLatLong": "40.430000,-79.900000", "ToLocLatLong": "40.440000,-79.880000"}
+            {"RoadSectionID": 2, "Facility": "I-79", "Condition": "Icy", "FromLocLatLong": "40.520000,-80.020000", "ToLocLatLong": "40.560000,-80.080000", "LastUpdate": recent},
+            {"RoadSectionID": 3, "Facility": "US 30", "Condition": "Wet with Freezing Conditions", "FromLocLatLong": "40.430000,-79.900000", "ToLocLatLong": "40.440000,-79.880000", "LastUpdate": recent}
         ]});
         let incidents = json!({"Results": [
             {"Id": "oh-1", "Latitude": 40.9, "Longitude": -80.7, "RouteName": "I-80", "Category": "Accident", "RoadStatus": "Partial Closure", "Description": "Crash on I-80 westbound."},
@@ -2342,8 +2657,8 @@ mod tests {
     #[test]
     fn radius_keeps_nearby_roads_and_lists_penndot_cameras() {
         let near = json!({"Values": [
-            {"EventID": 581, "EventType": "roadwork", "Facility": "HITE RD", "FromLocLatLong": "40.566278,-79.795637", "LaneStatus": "lane restriction", "Description": "Roadwork on HITE RD."},
-            {"EventID": 9, "EventType": "crash", "Facility": "I-76", "FromLocLatLong": "41.900000,-77.000000", "LaneStatus": "closed", "Description": "Too far east to be in a short radius."}
+            {"EventID": 581, "EventType": "roadwork", "Facility": "HITE RD", "FromLocLatLong": "40.566278,-79.795637", "LaneStatus": "lane restriction", "Description": "Roadwork on HITE RD.", "LastUpdate": recent_penndot_stamp()},
+            {"EventID": 9, "EventType": "crash", "Facility": "I-76", "FromLocLatLong": "41.900000,-77.000000", "LaneStatus": "closed", "Description": "Too far east to be in a short radius.", "ActualDateTimeOpened": ""}
         ]});
         let tight = collect_traffic(CollectArgs {
             lat: 40.475,
@@ -2411,17 +2726,17 @@ mod tests {
     fn live_penndot_camel_case_includes_closures_and_drops_duplicates() {
         let live = json!({"values": [
             {"eventID": 581, "eventType": "roadwork", "facility": "HITE RD", "direction": "eastbound", "fromLocLatLong": "40.566278,-79.795637", "toLocLatLong": "40.570501,-79.790632", "laneStatus": "Lane Restriction", "description": "Roadwork on HITE RD eastbound.", "lastUpdate": recent_penndot_stamp(), "actualDateTimeOpened": ""},
-            {"eventID": 12, "eventType": "special event", "facility": "PA 28", "fromLocLatLong": "40.50,-79.90", "laneStatus": "Closed", "description": "Closed for an event."},
-            {"eventID": 13, "eventType": "other incident", "facility": "I-79", "fromLocLatLong": "40.48,-79.84", "laneStatus": "hauler restriction", "description": "Hauler restriction on I-79."},
+            {"eventID": 12, "eventType": "special event", "facility": "PA 28", "fromLocLatLong": "40.50,-79.90", "laneStatus": "Closed", "description": "Closed for an event.", "actualDateTimeOpened": ""},
+            {"eventID": 13, "eventType": "other incident", "facility": "I-79", "fromLocLatLong": "40.48,-79.84", "laneStatus": "hauler restriction", "description": "Hauler restriction on I-79.", "lastUpdate": recent_penndot_stamp()},
             {"eventID": 14, "eventType": "incident cleared", "facility": "US 22", "fromLocLatLong": "40.45,-79.80", "laneStatus": "open", "description": "Cleared"}
         ]});
         let planned = json!({"values": [
             {"eventID": 581, "eventType": "roadwork", "facility": "HITE RD", "fromLocLatLong": "40.566278,-79.795637", "laneStatus": "Closed", "description": "Duplicate of the live event."},
-            {"eventID": 15, "eventType": "special event", "facility": "PA 8", "fromLocLatLong": "40.49,-79.86", "laneStatus": "Closed", "description": "Planned closure."}
+            {"eventID": 15, "eventType": "special event", "facility": "PA 8", "fromLocLatLong": "40.49,-79.86", "laneStatus": "Closed", "description": "Planned closure.", "lastUpdate": recent_penndot_stamp()}
         ]});
         let winter = json!({"values": [
             {"roadSectionID": 4, "facility": "I-80", "condition": "Clear", "conditionID": 1, "fromLocLatLong": "40.50,-79.90", "toLocLatLong": "40.51,-79.88"},
-            {"roadSectionID": 5, "facility": "I-79", "condition": "Snow Packed/Significant Snow Cover", "conditionID": 4, "fromLocLatLong": "40.52,-80.02", "toLocLatLong": "40.56,-80.08"}
+            {"roadSectionID": 5, "facility": "I-79", "condition": "Snow Packed/Significant Snow Cover", "conditionID": 4, "fromLocLatLong": "40.52,-80.02", "toLocLatLong": "40.56,-80.08", "lastUpdate": recent_penndot_stamp()}
         ]});
         let collected = collect_traffic(CollectArgs {
             lat: 40.475,
@@ -2459,18 +2774,58 @@ mod tests {
         assert_eq!(collected.traffic.routine_omitted, 1);
     }
 
+    fn eastern_date(offset_days: i64) -> String {
+        let utc = chrono::Utc::now() + chrono::Duration::days(offset_days);
+        let guess = if eastern_is_dst(utc.year(), utc.month(), utc.day()) { 4 } else { 5 };
+        (utc - chrono::Duration::hours(guess)).format("%Y-%m-%d").to_string()
+    }
+
+    fn recent_ampm() -> String {
+        let utc = chrono::Utc::now() - chrono::Duration::hours(1);
+        let guess = if eastern_is_dst(utc.year(), utc.month(), utc.day()) { 4 } else { 5 };
+        let eastern = utc - chrono::Duration::hours(guess);
+        let date = eastern.date_naive();
+        let offset = if eastern_is_dst(date.year(), date.month(), date.day()) { 4 } else { 5 };
+        let eastern = utc - chrono::Duration::hours(offset);
+        let hour24 = eastern.format("%H").to_string().parse::<u32>().unwrap_or(0);
+        let marker = if hour24 >= 12 { "PM" } else { "AM" };
+        let hour12 = match hour24 {
+            0 => 12,
+            13..=23 => hour24 - 12,
+            _ => hour24,
+        };
+        format!(
+            "{}/{}/{} {}:{:02} {}",
+            eastern.format("%m").to_string().parse::<u32>().unwrap_or(1),
+            eastern.format("%d").to_string().parse::<u32>().unwrap_or(1),
+            eastern.format("%Y"),
+            hour12,
+            eastern.format("%M").to_string().parse::<u32>().unwrap_or(0),
+            marker
+        )
+    }
+
     #[test]
-    fn penndot_keeps_old_closures_and_drops_cleared_or_stale_alerts() {
+    fn penndot_keeps_live_closures_and_drops_inactive_alerts() {
         let recent = recent_penndot_stamp();
+        let ampm = recent_ampm();
+        let start = eastern_date(-1);
+        let end = eastern_date(1);
         let live = json!({"Values": [
             {"EventID": 16, "EventType": "roadwork", "Facility": "PA 380", "FromLocLatLong": "40.480000,-79.840000", "LaneStatus": "lane restriction", "Description": "Old roadwork", "LastUpdate": "2019-08-27 14:31:55"},
-            {"EventID": 17, "EventType": "crash", "Facility": "I-376", "FromLocLatLong": "40.470000,-79.830000", "LaneStatus": "closed", "Description": "Still closed", "LastUpdate": "2019-08-27 14:31:55"},
+            {"EventID": 17, "EventType": "crash", "Facility": "I-376", "FromLocLatLong": "40.470000,-79.830000", "LaneStatus": "closed", "Description": "Still closed", "LastUpdate": "2019-08-27 14:31:55", "ActualDateTimeOpened": ""},
             {"EventID": 18, "EventType": "crash", "Facility": "US 22", "FromLocLatLong": "40.460000,-79.820000", "LaneStatus": "lane restriction", "Description": "Cleared crash", "LastUpdate": recent, "EventStatus": "Cleared"},
             {"EventID": 19, "EventType": "disabled vehicle", "Facility": "PA 8", "FromLocLatLong": "40.490000,-79.850000", "LaneStatus": "traffic disruption", "Description": "No timestamp"}
         ]});
         let planned = json!({"Values": [
             {"EventID": 20, "EventType": "roadwork", "Facility": "PA 380", "FromLocLatLong": "40.481000,-79.841000", "LaneStatus": "lane restriction", "Description": "Old plan", "LastUpdate": "2019-08-27 14:31:55"},
-            {"EventID": 21, "EventType": "special event", "Facility": "PA 28", "FromLocLatLong": "40.500000,-79.900000", "LaneStatus": "Closed", "Description": "Old planned closure", "LastUpdate": "2019-08-27 14:31:55"}
+            {"EventID": 21, "EventType": "special event", "Facility": "PA 28", "FromLocLatLong": "40.500000,-79.900000", "LaneStatus": "Closed", "Description": "Old planned closure", "LastUpdate": "2019-08-27 14:31:55"},
+            {"EventID": 22, "EventType": "special event", "Facility": "Butler St", "FromLocLatLong": "40.485000,-79.845000", "LaneStatus": "Closed", "Description": "Plan includes today", "LastUpdate": "2019-08-27 14:31:55", "EventRepetitionDetails": {"StartDate": start, "EndDate": end, "Occurs": "daily"}},
+            {"EventID": 23, "EventType": "special event", "Facility": "Frankstown Rd", "FromLocLatLong": "40.475000,-79.850000", "LaneStatus": "Closed", "Description": "Plan already ended", "LastUpdate": recent, "EventRepetitionDetails": {"StartDate": "2016-09-01", "EndDate": "2016-09-04", "Occurs": "daily"}}
+        ]});
+        let winter = json!({"Values": [
+            {"RoadSectionID": 6, "Facility": "PA 8", "Condition": "Icy", "FromLocLatLong": "40.455000,-79.810000", "ToLocLatLong": "40.460000,-79.800000", "LastUpdate": "04/10/2016 08:21 AM"},
+            {"RoadSectionID": 7, "Facility": "PA 380", "Condition": "Snow Covered", "FromLocLatLong": "40.465000,-79.815000", "ToLocLatLong": "40.468000,-79.810000", "LastUpdate": ampm}
         ]});
         let first = collect_traffic(CollectArgs {
             lat: 40.475,
@@ -2481,7 +2836,7 @@ mod tests {
             ohgo: false,
             penndot_events: Some(&Ok(live)),
             penndot_planned: Some(&Ok(planned)),
-            penndot_winter: None,
+            penndot_winter: Some(&Ok(winter)),
             penndot_cameras: None,
             penndot_only: true,
             ohgo_incidents: None,
@@ -2496,9 +2851,13 @@ mod tests {
         assert!(event_by(&first.traffic.events, "penndot:16").is_none());
         assert_eq!(event_by(&first.traffic.events, "penndot:17").unwrap().kind, "closure");
         assert!(event_by(&first.traffic.events, "penndot:18").is_none());
-        assert!(event_by(&first.traffic.events, "penndot:19").unwrap().affects_travel);
+        assert!(event_by(&first.traffic.events, "penndot:19").is_none());
         assert!(event_by(&first.traffic.events, "penndot:20").is_none());
-        assert_eq!(event_by(&first.traffic.events, "penndot:21").unwrap().kind, "closure");
+        assert!(event_by(&first.traffic.events, "penndot:21").is_none());
+        assert_eq!(event_by(&first.traffic.events, "penndot:22").unwrap().kind, "closure");
+        assert!(event_by(&first.traffic.events, "penndot:23").is_none());
+        assert!(event_by(&first.traffic.events, "penndot-winter:6").is_none());
+        assert_eq!(event_by(&first.traffic.events, "penndot-winter:7").unwrap().severity, "warn");
 
         let next_live = json!({"Values": [
             {"EventID": 19, "EventType": "disabled vehicle", "Facility": "PA 8", "FromLocLatLong": "40.490000,-79.850000", "LaneStatus": "traffic disruption", "Description": "No timestamp"}
@@ -2526,6 +2885,6 @@ mod tests {
         });
         assert!(event_by(&next.traffic.events, "penndot:17").is_none());
         assert!(event_by(&next.traffic.events, "penndot:21").is_none());
-        assert!(event_by(&next.traffic.events, "penndot:19").is_some());
+        assert!(event_by(&next.traffic.events, "penndot:19").is_none());
     }
 }
