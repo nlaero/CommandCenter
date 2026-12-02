@@ -166,9 +166,9 @@ export function sourceHint(typeId: string): string | null {
     case "lightning.glm":
       return "NOAA GOES-East lightning. Flashes outside the radius are dropped.";
     case "traffic.roads":
-      return "The distance is how far from the confirmed place the map and monitoring reach. PennDOT events inside that distance are listed with the cameras. The cameras are public 511PA stills. A TomTom key colors road speed on the map. Incidents and cameras still load when that key is empty.";
+      return "The distance is how far from the confirmed place the map and monitoring reach. PennDOT events inside that distance are listed with the cameras. Live and planned events older than 24 hours stay off, except an active road closure, which stays until PennDOT clears it. The cameras are public 511PA stills. A TomTom key colors major roads across the distance and smaller local roads around the place. Incidents and cameras still load when that key is empty.";
     case "traffic.penndot":
-      return "The same PennDOT event feed as Traffic, limited to this distance. Incidents, construction, road closures, and winter road conditions are listed here. Cameras stay on Traffic and on PennDOT cameras. Road speed uses the same TomTom key as Traffic.";
+      return "The same PennDOT event feed as Traffic, limited to this distance. Incidents, construction, road closures, and winter road conditions are listed here. Live and planned events older than 24 hours stay off, except an active road closure, which stays until PennDOT clears it. Cameras stay on Traffic and on PennDOT cameras. Road speed uses the same TomTom key as Traffic.";
     case "camera.penndot":
       return "These stills come from the public 511PA list, so a PennDOT key is not required. The view holds the number of cameras you pick and can rotate through the rest inside the distance.";
     case "disease.who":

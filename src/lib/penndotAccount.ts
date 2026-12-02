@@ -17,10 +17,10 @@ export function isPenndotLoginField(key: string): boolean {
 
 export function serverPenndotBlurb(typeId: string, fallback: string): string {
   if (typeId === "traffic.roads") {
-    return "Incidents, closures, travel delays, and road conditions around a confirmed place. Set how far the map and monitoring reach. Pennsylvania incidents, construction, road closures, and winter road conditions come from the PennDOT account on this server. Public 511PA camera stills inside the same distance open from this panel.";
+    return "Incidents, closures, travel delays, and road conditions around a confirmed place. Set how far the map and monitoring reach. Pennsylvania incidents, construction, road closures, and winter road conditions come from the PennDOT account on this server. Live and planned events older than 24 hours stay off, except an active road closure, which stays until PennDOT clears it. Public 511PA camera stills inside the same distance open from this panel.";
   }
   if (typeId === "traffic.penndot") {
-    return "Incidents, construction, road closures, and winter road conditions from PennDOT, inside the distance you set. This board uses the PennDOT account on the server. This panel does not open cameras.";
+    return "Incidents, construction, road closures, and winter road conditions from PennDOT, inside the distance you set. Live and planned events older than 24 hours stay off, except an active road closure, which stays until PennDOT clears it. This board uses the PennDOT account on the server. This panel does not open cameras.";
   }
   return fallback;
 }

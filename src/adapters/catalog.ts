@@ -108,7 +108,7 @@ export const ADAPTER_CATALOG: AdapterDefinition[] = [
     category: "product",
     name: "Traffic / road conditions",
     description:
-      "Incidents, closures, travel delays, and road conditions around a confirmed place. Set how far the map and monitoring reach. Road speed colors the map when a TomTom key is saved. Pennsylvania incidents, construction, road closures, and winter road conditions come from PennDOT's event feed once those credentials are saved. Maryland, Iowa, British Columbia, and Maine, New Hampshire, and Vermont use public feeds that need no key. Public 511PA camera stills inside the same distance open from this panel and do not use the event-feed account.",
+      "Incidents, closures, travel delays, and road conditions around a confirmed place. Set how far the map and monitoring reach. Road speed colors major roads across that distance and smaller local roads around the place when a TomTom key is saved. Pennsylvania incidents, construction, road closures, and winter road conditions come from PennDOT's event feed once those credentials are saved. Live and planned events older than 24 hours stay off the list, except an active road closure, which stays until PennDOT no longer reports it. A cleared alert or incident leaves on the next update. Maryland, Iowa, British Columbia, and Maine, New Hampshire, and Vermont use public feeds that need no key. Public 511PA camera stills inside the same distance open from this panel and do not use the event-feed account.",
     defaultWidget: "traffic",
     defaultRefresh: "2m",
     fields: [
@@ -151,7 +151,7 @@ export const ADAPTER_CATALOG: AdapterDefinition[] = [
         kind: "secret",
         required: false,
         secret: true,
-        help: "Optional. Colors road speed on the map for this distance. Stored in the OS keyring as tomtom.key, with no value filled in here. The panel still loads incidents and cameras when this is empty. On the Pi web board the key is CC_TOMTOM_KEY on the server, and this field stays off the form.",
+        help: "Optional. Colors speed on major roads across this distance and on smaller local roads around the place. Stored in the OS keyring as tomtom.key, with no value filled in here. The panel still loads incidents and cameras when this is empty. On the Pi web board the key is CC_TOMTOM_KEY on the server, and this field stays off the form.",
       },
     ],
   },
@@ -160,7 +160,7 @@ export const ADAPTER_CATALOG: AdapterDefinition[] = [
     category: "product",
     name: "PennDOT events",
     description:
-      "Incidents, construction, road closures, and winter road conditions from PennDOT's event feed, inside the distance you set. Same username and password as Traffic. This panel does not open cameras. Public 511PA stills stay on Traffic and on PennDOT cameras.",
+      "Incidents, construction, road closures, and winter road conditions from PennDOT's event feed, inside the distance you set. Live and planned events older than 24 hours stay off the list, except an active road closure, which stays until PennDOT no longer reports it. A cleared alert or incident leaves on the next update. Same username and password as Traffic. This panel does not open cameras. Public 511PA stills stay on Traffic and on PennDOT cameras.",
     defaultWidget: "traffic",
     defaultRefresh: "2m",
     fields: [
@@ -203,7 +203,7 @@ export const ADAPTER_CATALOG: AdapterDefinition[] = [
         kind: "secret",
         required: false,
         secret: true,
-        help: "Optional. Same OS keyring entry as Traffic. Colors road speed on this map. Leave it empty and the events still load. On the Pi web board the key is CC_TOMTOM_KEY on the server, and this field stays off the form.",
+        help: "Optional. Same OS keyring entry as Traffic. Colors speed on major roads across this distance and on smaller local roads around the place. Leave it empty and the events still load. On the Pi web board the key is CC_TOMTOM_KEY on the server, and this field stays off the form.",
       },
     ],
   },

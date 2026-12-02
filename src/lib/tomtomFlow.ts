@@ -13,6 +13,7 @@ import {
   flowStrokeWidth,
   paintOrder,
   segmentsInRadius,
+  tileBounds,
 } from "../../deploy/pi-web/tomtom-flow.mjs";
 
 export {
@@ -61,15 +62,35 @@ export function decodeFlowTileBase64(pbf: string, z: number, x: number, y: numbe
   return decodeFlowTile(bytes, z, x, y);
 }
 
-/** Roads inside the panel distance, slower ones last so they draw on top. */
+function insideTile(point: FlowPoint, tile: { z: number; x: number; y: number }): boolean {
+  const box = tileBounds(tile.z, tile.x, tile.y);
+  return point.lat <= box.north && point.lat >= box.south && point.lon >= box.west && point.lon <= box.east;
+}
+
+/**
+ * Roads inside the panel distance, slower ones last so they draw on top.
+ * A closer tile replaces the coarse copy of the same road.
+ */
 export function roadsFromFlow(body: TrafficFlowBody, lat: number, lon: number, radiusMi: number): FlowSegment[] {
-  const segments: FlowSegment[] = [];
+  const groups: Array<{ tile: FlowTileBody; segments: FlowSegment[] }> = [];
   for (const tile of body.tiles ?? []) {
     if (!tile?.pbf) continue;
     try {
-      segments.push(...decodeFlowTileBase64(tile.pbf, tile.z, tile.x, tile.y));
+      groups.push({ tile, segments: decodeFlowTileBase64(tile.pbf, tile.z, tile.x, tile.y) });
     } catch {
       /* one unreadable response does not drop the others */
+    }
+  }
+  const maxZ = groups.reduce((max, group) => Math.max(max, group.tile.z), 0);
+  const detailed = groups.filter((group) => group.tile.z === maxZ).map((group) => group.tile);
+  const segments: FlowSegment[] = [];
+  for (const group of groups) {
+    for (const segment of group.segments) {
+      const covered =
+        group.tile.z < maxZ &&
+        segment.points.length > 0 &&
+        segment.points.every((point) => detailed.some((tile) => insideTile(point, tile)));
+      if (!covered) segments.push(segment);
     }
   }
   return paintOrder(segmentsInRadius(segments, lat, lon, radiusMi));
