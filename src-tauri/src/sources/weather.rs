@@ -67,6 +67,9 @@ pub struct ScopeView {
     /// NOAA GOES still for this scope (full-disk vs CONUS).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub satellite_image_url: Option<String>,
+    /// Unix seconds for that still (`Last-Modified` of the image file).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub satellite_time: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,8 +207,22 @@ pub fn fetch(
         }
     }
 
+    let mut conus_time: Option<i64> = None;
+    let mut disk_time: Option<i64> = None;
+    if show_satellite {
+        if let Ok(head) = head_client() {
+            let needs_conus = scopes.iter().any(|id| id != "nationwide");
+            let needs_disk = scopes.iter().any(|id| id == "nationwide");
+            if needs_conus {
+                conus_time = image_last_modified(&head, GOES_CONUS);
+            }
+            if needs_disk {
+                disk_time = image_last_modified(&head, GOES_FULL_DISK);
+            }
+        }
+    }
     let satellite_image_url = if show_satellite {
-        Some(GOES_CONUS.to_string())
+        Some(versioned_image_url(GOES_CONUS, conus_time))
     } else {
         None
     };
@@ -213,6 +230,11 @@ pub fn fetch(
     let scope_views: Vec<ScopeView> = scopes
         .iter()
         .map(|id| {
+            let satellite_time = if id == "nationwide" {
+                disk_time
+            } else {
+                conus_time
+            };
             build_scope(
                 id,
                 lat,
@@ -220,6 +242,7 @@ pub fn fetch(
                 radar_host.as_str(),
                 radar_path.as_deref(),
                 show_satellite,
+                satellite_time,
             )
         })
         .collect();
@@ -352,6 +375,63 @@ fn parse_scopes(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn head_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
+    reqwest::blocking::Client::builder()
+        .user_agent("CommandCenter/0.1 (personal weather; +https://github.com/nlaero/CommandCenter)")
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+}
+
+/// `Last-Modified` of a satellite still. Redirects stay HEAD so the JPEG is not downloaded.
+fn image_last_modified(client: &reqwest::blocking::Client, url: &str) -> Option<i64> {
+    let mut current = url.to_string();
+    for _ in 0..4 {
+        let resp = match client.head(&current).send() {
+            Ok(resp) => resp,
+            Err(err) => {
+                eprintln!("satellite image time failed: {err}");
+                return None;
+            }
+        };
+        let status = resp.status();
+        if status.is_redirection() {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())?;
+            current = match url::Url::parse(&current).and_then(|base| base.join(location)) {
+                Ok(next) => next.to_string(),
+                Err(_) => return None,
+            };
+            continue;
+        }
+        if !status.is_success() {
+            eprintln!("satellite image time HTTP {status}");
+            return None;
+        }
+        let header = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())?;
+        return http_date_unix(header);
+    }
+    None
+}
+
+fn http_date_unix(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc2822(value.trim())
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn versioned_image_url(url: &str, unix: Option<i64>) -> String {
+    match unix {
+        Some(time) => format!("{url}?v={time}"),
+        None => url.to_string(),
+    }
+}
+
 fn build_scope(
     id: &str,
     lat: f64,
@@ -359,6 +439,7 @@ fn build_scope(
     radar_host: &str,
     radar_path: Option<&str>,
     show_satellite: bool,
+    satellite_time: Option<i64>,
 ) -> ScopeView {
     // RainViewer free personal API: max zoom 7 (as of 2026-01-01 transition).
     let (label, zoom, grid, sat_url) = match id {
@@ -398,10 +479,11 @@ fn build_scope(
         tiles,
         grid_size: grid,
         satellite_image_url: if show_satellite {
-            Some(sat_url.to_string())
+            Some(versioned_image_url(sat_url, satellite_time))
         } else {
             None
         },
+        satellite_time: if show_satellite { satellite_time } else { None },
     }
 }
 
@@ -645,6 +727,7 @@ mod tests {
             RAINVIEWER_HOST_DEFAULT,
             Some("/v2/radar/1"),
             true,
+            None,
         );
         assert_eq!(scope.zoom, 7);
         assert_eq!(scope.tiles.len(), 9);
@@ -656,6 +739,50 @@ mod tests {
             .base_url
             .ends_with(&format!("/{}/{}/{}", center.z, center.y, center.x)));
         assert!(!center.base_url.contains("cartocdn"));
+        assert!(scope.satellite_time.is_none());
+    }
+
+    #[test]
+    fn satellite_still_uses_its_own_image_time() {
+        let scope = build_scope(
+            "nationwide",
+            30.27,
+            -97.74,
+            RAINVIEWER_HOST_DEFAULT,
+            None,
+            true,
+            Some(1_796_182_868),
+        );
+        assert_eq!(scope.satellite_time, Some(1_796_182_868));
+        assert!(scope
+            .satellite_image_url
+            .as_deref()
+            .unwrap_or("")
+            .ends_with("?v=1796182868"));
+    }
+
+    #[test]
+    fn http_date_is_unix_seconds() {
+        assert_eq!(
+            http_date_unix("Wed, 02 Dec 2026 03:41:08 GMT"),
+            Some(1_796_182_868)
+        );
+        assert_eq!(http_date_unix("nope"), None);
+    }
+
+    #[test]
+    fn latest_radar_frame_is_the_image_on_the_map() {
+        let maps = json!({
+            "radar": {
+                "past": [
+                    { "time": 100, "path": "/v2/radar/old" },
+                    { "time": 200, "path": "/v2/radar/new" }
+                ]
+            }
+        });
+        let (time, path) = latest_frame(&maps, &["radar", "past"]).unwrap();
+        assert_eq!(time, 200);
+        assert_eq!(path, "/v2/radar/new");
     }
 
     #[test]

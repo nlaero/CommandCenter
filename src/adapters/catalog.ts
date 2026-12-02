@@ -13,9 +13,9 @@ export const ADAPTER_CATALOG: AdapterDefinition[] = [
     category: "product",
     name: "Weather",
     description:
-      "Live conditions (Open-Meteo), RainViewer radar, NOAA GOES satellite, and local NWS watches/warnings that feed the board alerts pane when this source is on the board.",
+      "Live conditions (Open-Meteo), RainViewer radar, NOAA GOES satellite, and local NWS watches/warnings that feed the board alerts pane when this source is on the board. Radar and satellite imagery refresh every minute.",
     defaultWidget: "weather",
-    defaultRefresh: "10m",
+    defaultRefresh: "1m",
     fields: [
       {
         key: "location",

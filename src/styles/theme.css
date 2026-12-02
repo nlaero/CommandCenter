@@ -2127,6 +2127,22 @@ body.cc-display-framed #root {
   pointer-events: none;
 }
 
+.weather-image-time {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 2;
+  max-width: calc(100% - 12px);
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: rgba(8, 10, 14, 0.82);
+  color: #f4f7fb;
+  font-family: var(--cc-mono);
+  font-size: 0.68rem;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
 .weather-footer {
   border-top: 1px solid var(--cc-border);
   padding: 5px 10px;
