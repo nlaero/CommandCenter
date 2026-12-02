@@ -86,7 +86,7 @@ export function SourceBody({ sourceId, source, sources = {} }: Props) {
     return <XPanel sourceId={sourceId} source={source} configRevision={revision} />;
   }
 
-  if (source.type === "traffic.roads") {
+  if (source.type === "traffic.roads" || source.type === "traffic.penndot") {
     return (
       <TrafficPanel sourceId={sourceId} source={source} configRevision={revision} />
     );

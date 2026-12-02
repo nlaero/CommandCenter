@@ -3,6 +3,7 @@ import { trafficEventsToBoardAlerts } from "./boardAlerts.ts";
 import {
   collectTraffic,
   compassNetworks,
+  fetchPenndotEventPayload,
   feedsFor,
   milesBetween,
   regionBounds,
@@ -487,5 +488,126 @@ assert.equal(wide.traffic.cameras[0]?.id, "penndot-cam:100");
 assert.equal(wide.traffic.cameras[0]?.views[0]?.imageUrl, "https://www.511pa.com/map/Cctv/55");
 assert.match(wide.note, /opened from the list/);
 assert.ok(wide.attribution.includes("511PA cameras"));
+
+const liveShape = collectTraffic({
+  ...pennHills,
+  secrets: { penndotUser: "road", penndotPassword: "secret" },
+  only: "penndot",
+  cameras: false,
+  bodies: {
+    penndotEvents: {
+      json: {
+        values: [
+          {
+            eventID: 581,
+            eventType: "roadwork",
+            facility: "HITE RD",
+            direction: "eastbound",
+            fromLocLatLong: "40.566278,-79.795637",
+            toLocLatLong: "40.570501,-79.790632",
+            laneStatus: "Lane Restriction",
+            description: "Roadwork on HITE RD eastbound.",
+            lastUpdate: "2019-08-27 14:31:55",
+            actualDateTimeOpened: "",
+          },
+          {
+            eventID: 12,
+            eventType: "special event",
+            facility: "PA 28",
+            fromLocLatLong: "40.50,-79.90",
+            laneStatus: "Closed",
+            description: "Closed for an event.",
+          },
+          {
+            eventID: 13,
+            eventType: "other incident",
+            facility: "I-79",
+            fromLocLatLong: "40.48,-79.84",
+            laneStatus: "hauler restriction",
+            description: "Hauler restriction on I-79.",
+          },
+          {
+            eventID: 14,
+            eventType: "incident cleared",
+            facility: "US 22",
+            fromLocLatLong: "40.45,-79.80",
+            laneStatus: "open",
+            description: "Cleared",
+          },
+        ],
+      },
+    },
+    penndotPlanned: {
+      json: {
+        values: [
+          {
+            eventID: 581,
+            eventType: "roadwork",
+            facility: "HITE RD",
+            fromLocLatLong: "40.566278,-79.795637",
+            laneStatus: "Closed",
+            description: "Duplicate of the live event.",
+          },
+          {
+            eventID: 15,
+            eventType: "special event",
+            facility: "PA 8",
+            fromLocLatLong: "40.49,-79.86",
+            laneStatus: "Closed",
+            description: "Planned closure.",
+          },
+        ],
+      },
+    },
+    penndotWinter: {
+      json: {
+        values: [
+          {
+            roadSectionID: 4,
+            facility: "I-80",
+            condition: "Clear",
+            conditionID: 1,
+            fromLocLatLong: "40.50,-79.90",
+            toLocLatLong: "40.51,-79.88",
+          },
+          {
+            roadSectionID: 5,
+            facility: "I-79",
+            condition: "Snow Packed/Significant Snow Cover",
+            conditionID: 4,
+            fromLocLatLong: "40.52,-80.02",
+            toLocLatLong: "40.56,-80.08",
+          },
+        ],
+      },
+    },
+  },
+});
+const liveById = Object.fromEntries(liveShape.traffic.events.map((event) => [event.id, event]));
+assert.equal(liveById["penndot:581"]?.kind, "roadwork");
+assert.equal(liveById["penndot:581"]?.severity, "warn");
+assert.equal(liveShape.traffic.events.filter((event) => event.id === "penndot:581").length, 1);
+assert.equal(liveById["penndot:12"]?.kind, "closure");
+assert.equal(liveById["penndot:12"]?.severity, "alert");
+assert.equal(liveById["penndot:13"]?.affectsTravel, true);
+assert.equal(liveById["penndot:14"], undefined);
+assert.equal(liveById["penndot:15"]?.kind, "closure");
+assert.equal(liveById["penndot-winter:4"], undefined);
+assert.equal(liveById["penndot-winter:5"]?.severity, "alert");
+assert.equal(liveShape.traffic.routineOmitted, 1);
+assert.deepEqual(liveShape.traffic.cameras, []);
+assert.ok(!liveShape.traffic.feeds.some((feed) => feed.id === "ohgo"));
+
+const outside = await fetchPenndotEventPayload(
+  { lat: 39.74, lon: -104.99, label: "Denver" },
+  {},
+  80,
+  async () => {
+    throw new Error("should not fetch");
+  },
+);
+assert.match(outside.note, /does not reach Pennsylvania/);
+assert.equal(outside.traffic.events.length, 0);
+assert.equal(outside.traffic.cameras.length, 0);
 
 console.log("traffic.test.ts ok");

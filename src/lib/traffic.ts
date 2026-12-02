@@ -43,6 +43,7 @@ export type FeedBody = {
 
 export type TrafficBodies = {
   penndotEvents?: FeedBody;
+  penndotPlanned?: FeedBody;
   penndotWinter?: FeedBody;
   ohgoIncidents?: FeedBody;
   ohgoDelays?: FeedBody;
@@ -76,7 +77,7 @@ const FEED_NAME: Record<TrafficFeedId, string> = {
 };
 
 const PENNDOT_NOTE =
-  "Pennsylvania's free 511 feed needs the PennDOT username and password on this source before live incidents and winter road conditions can load.";
+  "Pennsylvania's event feed needs the PennDOT username and password on this source before incidents, construction, road closures, and winter road conditions can load.";
 
 type ParseResult = {
   events: TrafficEvent[];
@@ -184,6 +185,12 @@ export function collectTraffic(input: {
   radiusMi?: number;
   secrets?: TrafficSecrets;
   bodies?: TrafficBodies;
+  /** Limit this pass to one feed. The PennDOT events source uses this. */
+  only?: TrafficFeedId;
+  /** Traffic includes public 511PA stills. The events source does not. */
+  cameras?: boolean;
+  /** True when the Pi web server holds the PennDOT account and the browser does not. */
+  penndotReady?: boolean;
 }): { traffic: TrafficPayload; attribution: string; note: string } {
   const radiusMi = trafficRadius(input.radiusMi);
   const previousRadius = activeRadius;
@@ -202,21 +209,25 @@ function collectTrafficAt(
     label?: string;
     secrets?: TrafficSecrets;
     bodies?: TrafficBodies;
+    only?: TrafficFeedId;
+    cameras?: boolean;
+    penndotReady?: boolean;
   },
   radiusMi: number,
 ): { traffic: TrafficPayload; attribution: string; note: string } {
   const bounds = regionBounds(input.lat, input.lon, radiusMi);
   const secrets = input.secrets ?? {};
   const bodies = input.bodies ?? {};
-  const needed = feedsFor(bounds);
+  const needed = feedsFor(bounds).filter((id) => !input.only || id === input.only);
   const reports: TrafficFeedReport[] = [];
   const events: TrafficEvent[] = [];
   let routineOmitted = 0;
   const liveNames: string[] = [];
+  const penndotReady = input.penndotReady ?? hasSecret(secrets.penndotUser, secrets.penndotPassword);
 
   for (const id of needed) {
     const name = FEED_NAME[id];
-    if (id === "penndot" && !hasSecret(secrets.penndotUser, secrets.penndotPassword)) {
+    if (id === "penndot" && !penndotReady) {
       reports.push({ id, name, status: "needs-credentials", detail: PENNDOT_NOTE });
       continue;
     }
@@ -235,7 +246,10 @@ function collectTrafficAt(
   }
 
   const limited = limitEvents(events);
-  const cameraList = needed.includes("penndot") ? readCameras(bodies.penndotCameras, input.lat, input.lon, radiusMi) : emptyCameras();
+  const cameraList =
+    input.cameras !== false && needed.includes("penndot")
+      ? readCameras(bodies.penndotCameras, input.lat, input.lon, radiusMi)
+      : emptyCameras();
   if (cameraList.cameras.length > 0) liveNames.push("511PA cameras");
   const traffic: TrafficPayload = {
     lat: input.lat,
@@ -258,25 +272,27 @@ export async function fetchTrafficPayload(
   secrets: Record<string, string>,
   get: (url: string, init?: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
   radiusInput?: unknown,
+  serverAuth = false,
 ): Promise<{ traffic: TrafficPayload; attribution: string; note: string }> {
   const radiusMi = trafficRadius(radiusInput);
   const bounds = regionBounds(place.lat, place.lon, radiusMi);
   const needed = new Set(feedsFor(bounds));
   const penndotUser = secrets["penndot.username"]?.trim() ?? "";
   const penndotPassword = secrets["penndot.password"]?.trim() ?? "";
+  const localPenndot = Boolean(penndotUser && penndotPassword);
   const bodies: TrafficBodies = {};
+  let penndotReady = localPenndot;
 
   const jobs: Array<Promise<void>> = [];
-  if (needed.has("penndot") && penndotUser && penndotPassword) {
-    const headers = { authorization: basicAuth(penndotUser, penndotPassword) };
+  if (needed.has("penndot") && (localPenndot || serverAuth)) {
+    const headers = penndotHeaders(penndotUser, penndotPassword, serverAuth);
     jobs.push(
-      readJson(get, "/proxy/penndot/RCRS_Event_Data/api/RCRS/liveEvents", { headers }).then((body) => {
-        bodies.penndotEvents = body;
-      }),
-    );
-    jobs.push(
-      readJson(get, "/proxy/penndot/RCRS_Event_Data/api/RCRS/winterConditions", { headers }).then((body) => {
-        bodies.penndotWinter = body;
+      loadPenndotEventBodies(get, headers).then((loaded) => {
+        if (penndotAuthMissing(loaded) && !localPenndot) return;
+        bodies.penndotEvents = loaded.penndotEvents;
+        bodies.penndotPlanned = loaded.penndotPlanned;
+        bodies.penndotWinter = loaded.penndotWinter;
+        penndotReady = true;
       }),
     );
   }
@@ -351,6 +367,63 @@ export async function fetchTrafficPayload(
     radiusMi,
     secrets: { penndotUser, penndotPassword },
     bodies,
+    penndotReady,
+  });
+}
+
+/** PennDOT events only. Cameras stay on the traffic source and the public stills source. */
+export async function fetchPenndotEventPayload(
+  place: { lat: number; lon: number; label?: string },
+  secrets: Record<string, string>,
+  radiusInput: unknown,
+  get: (url: string, init?: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
+  serverAuth = false,
+): Promise<{ traffic: TrafficPayload; attribution: string; note: string }> {
+  const radiusMi = trafficRadius(radiusInput);
+  const bounds = regionBounds(place.lat, place.lon, radiusMi);
+  const label = place.label?.trim() || undefined;
+  if (!feedsFor(bounds).includes("penndot")) {
+    return {
+      traffic: {
+        lat: place.lat,
+        lon: place.lon,
+        label,
+        radiusMi,
+        bounds,
+        feeds: [],
+        events: [],
+        routineOmitted: 0,
+        cameras: [],
+        camerasOmitted: 0,
+      },
+      attribution: "PennDOT 511",
+      note: "This distance does not reach Pennsylvania, so there are no PennDOT events to show.",
+    };
+  }
+  const penndotUser = secrets["penndot.username"]?.trim() ?? "";
+  const penndotPassword = secrets["penndot.password"]?.trim() ?? "";
+  const localPenndot = Boolean(penndotUser && penndotPassword);
+  const bodies: TrafficBodies = {};
+  let penndotReady = localPenndot;
+  if (localPenndot || serverAuth) {
+    const loaded = await loadPenndotEventBodies(get, penndotHeaders(penndotUser, penndotPassword, serverAuth));
+    if (!penndotAuthMissing(loaded) || localPenndot) {
+      bodies.penndotEvents = loaded.penndotEvents;
+      bodies.penndotPlanned = loaded.penndotPlanned;
+      bodies.penndotWinter = loaded.penndotWinter;
+      penndotReady = true;
+    }
+  }
+  return collectTraffic({
+    lat: place.lat,
+    lon: place.lon,
+    label,
+    radiusMi,
+    secrets: { penndotUser, penndotPassword },
+    bodies,
+    only: "penndot",
+    cameras: false,
+    penndotReady,
   });
 }
 
@@ -538,7 +611,7 @@ function severityRank(severity: TrafficSeverity): number {
 }
 
 function bodiesFor(id: TrafficFeedId, bodies: TrafficBodies): FeedBody[] {
-  if (id === "penndot") return [bodies.penndotEvents, bodies.penndotWinter].filter(isBody);
+  if (id === "penndot") return [bodies.penndotEvents, bodies.penndotPlanned, bodies.penndotWinter].filter(isBody);
   if (id === "ohgo") return [bodies.ohgoIncidents, bodies.ohgoDelays].filter(isBody);
   if (id === "chart") return [bodies.chartEvents, bodies.chartClosures].filter(isBody);
   if (id === "iowa") return [bodies.iowaEvents, bodies.iowaConditions].filter(isBody);
@@ -579,9 +652,20 @@ function mergeFeed(name: string, parts: FeedBody[], parsed: ParseResult[]): {
   return {
     status: "live",
     detail: httpError ? `${name} ${httpError}` : undefined,
-    events,
+    events: dedupeEvents(events),
     routineOmitted,
   };
+}
+
+function dedupeEvents(events: TrafficEvent[]): TrafficEvent[] {
+  const seen = new Set<string>();
+  const out: TrafficEvent[] = [];
+  for (const event of events) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    out.push(event);
+  }
+  return out;
 }
 
 function parseFeed(id: TrafficFeedId, part: FeedBody, lat: number, lon: number): ParseResult {
@@ -599,7 +683,7 @@ function parsePenndot(body: unknown, lat: number, lon: number): ParseResult {
   const events: TrafficEvent[] = [];
   let routineOmitted = 0;
   for (const row of values) {
-    if (text(row.Condition) || text(row.ConditionID)) {
+    if (text(pd(row, "Condition")) || text(pd(row, "ConditionID"))) {
       const winter = winterEvent(row, lat, lon);
       if (winter === "routine") routineOmitted += 1;
       else if (winter) events.push(winter);
@@ -612,23 +696,16 @@ function parsePenndot(body: unknown, lat: number, lon: number): ParseResult {
 }
 
 function penndotEvent(row: Record<string, unknown>, lat: number, lon: number): TrafficEvent | null {
-  const reopened = text(row.ActualDateTimeOpened);
-  const lane = (text(row.LaneStatus) ?? "").toLowerCase();
-  const kindName = (text(row.EventType) ?? "").toLowerCase();
+  const reopened = text(pd(row, "ActualDateTimeOpened"));
+  const lane = (text(pd(row, "LaneStatus")) ?? "").toLowerCase();
+  const kindName = (text(pd(row, "EventType")) ?? "").toLowerCase();
   if (reopened || lane === "open" || kindName === "incident cleared") return null;
-  const point = inCircle(
-    lat,
-    lon,
-    [
-      latLonPair(row.IncidentLocLatLong),
-      latLonPair(row.FromLocLatLong),
-      latLonPair(row.ToLocLatLong),
-      midpoint(latLonPair(row.FromLocLatLong), latLonPair(row.ToLocLatLong)),
-    ],
-  );
+  const from = latLonPair(pd(row, "FromLocLatLong"));
+  const to = latLonPair(pd(row, "ToLocLatLong"));
+  const point = inCircle(lat, lon, [latLonPair(pd(row, "IncidentLocLatLong")), from, to, midpoint(from, to)]);
   if (!point) return null;
-  const facility = text(row.Facility);
-  const description = text(row.Description);
+  const facility = text(pd(row, "Facility"));
+  const description = text(pd(row, "Description"));
   const travelLane =
     lane === "closed" ||
     lane === "lane restriction" ||
@@ -637,6 +714,7 @@ function penndotEvent(row: Record<string, unknown>, lat: number, lon: number): T
     lane === "traffic disruption" ||
     lane === "speed restriction" ||
     lane === "vehicle restriction" ||
+    lane === "hauler restriction" ||
     lane === "no entry access";
   const crash = /crash|debris|flood|bridge outage|disabled|vehicle fire|downed|winter weather|damaged roadway/.test(
     kindName,
@@ -644,17 +722,17 @@ function penndotEvent(row: Record<string, unknown>, lat: number, lon: number): T
   const affectsTravel = travelLane || crash;
   if (lane === "shoulder closed") {
     return makeEvent({
-      id: `penndot:${text(row.EventID) ?? description ?? facility ?? "event"}`,
+      id: `penndot:${text(pd(row, "EventID")) ?? description ?? facility ?? "event"}`,
       title: description || joinWords([kindName, "on", facility]) || "Road event",
       kind: "incident",
       severity: "info",
       affectsTravel: false,
-      summary: text(row.LaneStatus),
+      summary: text(pd(row, "LaneStatus")),
       road: facility,
-      direction: text(row.Direction),
+      direction: text(pd(row, "Direction")),
       lat: point.lat,
       lon: point.lon,
-      updatedAt: text(row.LastUpdate) ?? text(row.DateTimeVerified),
+      updatedAt: text(pd(row, "LastUpdate")) ?? text(pd(row, "DateTimeVerified")),
       detailUrl: "https://www.511pa.com/",
       feedName: FEED_NAME.penndot,
     });
@@ -669,17 +747,17 @@ function penndotEvent(row: Record<string, unknown>, lat: number, lon: number): T
         ? "roadwork"
         : "incident";
   return makeEvent({
-    id: `penndot:${text(row.EventID) ?? `${point.lat},${point.lon}`}`,
-    title: description || joinWords([text(row.EventType), "on", facility]) || "Road event",
+    id: `penndot:${text(pd(row, "EventID")) ?? `${point.lat},${point.lon}`}`,
+    title: description || joinWords([text(pd(row, "EventType")), "on", facility]) || "Road event",
     kind,
     severity,
     affectsTravel,
-    summary: [text(row.LaneStatus), text(row.AffectedLanes)].filter(Boolean).join(" · ") || undefined,
+    summary: [text(pd(row, "LaneStatus")), text(pd(row, "AffectedLanes"))].filter(Boolean).join(" · ") || undefined,
     road: facility,
-    direction: text(row.Direction),
+    direction: text(pd(row, "Direction")),
     lat: point.lat,
     lon: point.lon,
-    updatedAt: text(row.LastUpdate) ?? text(row.CreateTime),
+    updatedAt: text(pd(row, "LastUpdate")) ?? text(pd(row, "CreateTime")),
     detailUrl: "https://www.511pa.com/",
     feedName: FEED_NAME.penndot,
   });
@@ -690,24 +768,24 @@ function winterEvent(
   lat: number,
   lon: number,
 ): TrafficEvent | "routine" | null {
-  const condition = text(row.Condition) ?? "";
+  const condition = text(pd(row, "Condition")) ?? "";
   const rank = winterRank(condition);
-  const from = latLonPair(row.FromLocLatLong);
-  const to = latLonPair(row.ToLocLatLong);
+  const from = latLonPair(pd(row, "FromLocLatLong"));
+  const to = latLonPair(pd(row, "ToLocLatLong"));
   const point = inCircle(lat, lon, [midpoint(from, to), from, to]);
   if (!point) return null;
   if (rank === "routine") return "routine";
   return makeEvent({
-    id: `penndot-winter:${text(row.RoadSectionID) ?? `${point.lat},${point.lon}`}`,
-    title: `${condition} · ${text(row.Facility) ?? "road"}`,
+    id: `penndot-winter:${text(pd(row, "RoadSectionID")) ?? `${point.lat},${point.lon}`}`,
+    title: `${condition} · ${text(pd(row, "Facility")) ?? "road"}`,
     kind: "condition",
     severity: rank === "alert" ? "alert" : "warn",
     affectsTravel: true,
-    summary: [text(row.CountyName), text(row.FromLoc), text(row.ToLoc)].filter(Boolean).join(" · "),
-    road: text(row.Facility),
+    summary: [text(pd(row, "CountyName")), text(pd(row, "FromLoc")), text(pd(row, "ToLoc"))].filter(Boolean).join(" · "),
+    road: text(pd(row, "Facility")),
     lat: point.lat,
     lon: point.lon,
-    updatedAt: text(row.LastUpdate),
+    updatedAt: text(pd(row, "LastUpdate")),
     detailUrl: "https://www.511pa.com/",
     feedName: FEED_NAME.penndot,
   });
@@ -1295,6 +1373,16 @@ function clip(value: string | undefined, max: number): string | undefined {
   return textValue.length > max ? `${textValue.slice(0, max - 1)}…` : textValue;
 }
 
+/** Docs use PascalCase. The live event service returns the same names in camelCase. */
+function pd(row: Record<string, unknown>, name: string): unknown {
+  if (Object.prototype.hasOwnProperty.call(row, name)) return row[name];
+  const target = name.toLowerCase();
+  for (const key of Object.keys(row)) {
+    if (key.toLowerCase() === target) return row[key];
+  }
+  return undefined;
+}
+
 function text(value: unknown): string | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
   if (typeof value !== "string") return undefined;
@@ -1348,6 +1436,7 @@ async function readJson(
   try {
     const response = await get(url, init);
     if (response.status === 401 || response.status === 403) {
+      if (response.headers.get("x-cc-auth") === "missing") return { error: "needs-credentials" };
       return { error: "refused the saved credentials." };
     }
     if (!response.ok) return { error: "did not respond." };
@@ -1429,6 +1518,38 @@ export async function loadPenndotCameraRecords(
   }
   cameraCache = { at: Date.now(), records };
   return { json: { data: records } };
+}
+
+function penndotHeaders(
+  user: string,
+  pass: string,
+  serverAuth: boolean,
+): Record<string, string> | undefined {
+  if (user && pass && !serverAuth) return { authorization: basicAuth(user, pass) };
+  return undefined;
+}
+
+async function loadPenndotEventBodies(
+  get: (url: string, init?: RequestInit) => Promise<Response>,
+  headers?: Record<string, string>,
+): Promise<Pick<TrafficBodies, "penndotEvents" | "penndotPlanned" | "penndotWinter">> {
+  const init = headers ? { headers } : undefined;
+  const [penndotEvents, penndotPlanned, penndotWinter] = await Promise.all([
+    readJson(get, "/proxy/penndot/liveEvents", init),
+    readJson(get, "/proxy/penndot/plannedEvents", init),
+    readJson(get, "/proxy/penndot/winterConditions", init),
+  ]);
+  return { penndotEvents, penndotPlanned, penndotWinter };
+}
+
+function penndotAuthMissing(
+  loaded: Pick<TrafficBodies, "penndotEvents" | "penndotPlanned" | "penndotWinter">,
+): boolean {
+  return (
+    loaded.penndotEvents?.error === "needs-credentials" &&
+    loaded.penndotPlanned?.error === "needs-credentials" &&
+    loaded.penndotWinter?.error === "needs-credentials"
+  );
 }
 
 function basicAuth(user: string, pass: string): string {

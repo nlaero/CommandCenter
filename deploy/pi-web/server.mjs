@@ -9,6 +9,8 @@
  *   CC_WEB_PORT          bind port (default 5850)
  *   CC_WEB_UNLOCK_PASSWORD  admin password for Settings / layout (required)
  *   CC_WEB_DATA_DIR      board JSON dir (default: ./data next to this file)
+ *   CC_PENNDOT_USERNAME  PennDOT event-feed username (optional; value stays out of git)
+ *   CC_PENNDOT_PASSWORD  PennDOT event-feed password (optional; value stays out of git)
  */
 import http from "node:http";
 import fs from "node:fs";
@@ -41,7 +43,7 @@ const PROXY_ROUTES = {
   "/proxy/nominatim": "https://nominatim.openstreetmap.org",
   "/proxy/geocode": "https://geocoding-api.open-meteo.com",
   "/proxy/ipwho": "https://ipwho.is",
-  "/proxy/penndot": "https://gisdata.penndot.pa.gov",
+  "/proxy/penndot": "https://eventsdata.dot.pa.gov",
   "/proxy/511pa": "https://www.511pa.com",
   "/proxy/ohgo": "https://publicapi.ohgo.com",
   "/proxy/chart": "https://chartexp1.sha.maryland.gov",
@@ -194,6 +196,16 @@ async function serveStatic(req, res, urlPath) {
   }
 }
 
+function penndotProxyAuthorization(clientAuthorization) {
+  const user = (process.env.CC_PENNDOT_USERNAME || "").trim();
+  const pass = process.env.CC_PENNDOT_PASSWORD || "";
+  if (user && pass.trim()) {
+    return "Basic " + Buffer.from(`${user}:${pass}`, "utf8").toString("base64");
+  }
+  if (typeof clientAuthorization === "string" && clientAuthorization.trim()) return clientAuthorization;
+  return "";
+}
+
 async function proxyData(req, res, prefix, targetBase, url) {
   const upstream = targetBase + url.slice(prefix.length);
   const headers = {
@@ -214,7 +226,20 @@ async function proxyData(req, res, prefix, targetBase, url) {
     headers["if-modified-since"] = req.headers["if-modified-since"];
   }
   if (prefix === "/proxy/511pa") headers["x-requested-with"] = "XMLHttpRequest";
-  if ((prefix === "/proxy/penndot" || prefix === "/proxy/ohgo") && typeof req.headers.authorization === "string") {
+  if (prefix === "/proxy/penndot") {
+    const authorization = penndotProxyAuthorization(
+      typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+    );
+    if (!authorization) {
+      res.statusCode = 401;
+      res.setHeader("x-cc-auth", "missing");
+      res.setHeader("cache-control", "no-store");
+      res.end();
+      return;
+    }
+    headers.authorization = authorization;
+  }
+  if (prefix === "/proxy/ohgo" && typeof req.headers.authorization === "string") {
     headers.authorization = req.headers.authorization;
   }
   const upstreamRes = await fetch(upstream, { headers });

@@ -23,12 +23,13 @@ thread_local! {
     static ACTIVE_RADIUS: Cell<f64> = Cell::new(REGION_MILES);
 }
 
-const PENNDOT_NOTE: &str = "Pennsylvania's free 511 feed needs the PennDOT username and password on this source before live incidents and winter road conditions can load.";
+const PENNDOT_NOTE: &str = "Pennsylvania's event feed needs the PennDOT username and password on this source before incidents, construction, road closures, and winter road conditions can load.";
 #[allow(dead_code)]
 const OHGO_NOTE: &str = "Ohio's free OHGO feed needs an API key on this source before live incidents and travel delays can load.";
 
-const PENNDOT_LIVE: &str = "https://gisdata.penndot.pa.gov/RCRS_Event_Data/api/RCRS/liveEvents";
-const PENNDOT_WINTER: &str = "https://gisdata.penndot.pa.gov/RCRS_Event_Data/api/RCRS/winterConditions";
+const PENNDOT_LIVE: &str = "https://eventsdata.dot.pa.gov/liveEvents";
+const PENNDOT_PLANNED: &str = "https://eventsdata.dot.pa.gov/plannedEvents";
+const PENNDOT_WINTER: &str = "https://eventsdata.dot.pa.gov/winterConditions";
 #[allow(dead_code)]
 const OHGO_INCIDENTS: &str = "https://publicapi.ohgo.com/api/v1/incidents";
 #[allow(dead_code)]
@@ -223,6 +224,7 @@ pub fn fetch(
         .build()?;
 
     let mut penndot_events = None;
+    let mut penndot_planned = None;
     let mut penndot_winter = None;
     let mut penndot_cameras = None;
     let mut chart_events = None;
@@ -234,8 +236,10 @@ pub fn fetch(
 
     if needed.contains(&FeedId::Penndot) {
         if let (Some(user), Some(pass)) = (user.as_deref(), pass.as_deref()) {
-            penndot_events = Some(get_json(&client, PENNDOT_LIVE, Auth::Basic { user, pass }));
-            penndot_winter = Some(get_json(&client, PENNDOT_WINTER, Auth::Basic { user, pass }));
+            let loaded = load_penndot_events(&client, user, pass);
+            penndot_events = Some(loaded.events);
+            penndot_planned = Some(loaded.planned);
+            penndot_winter = Some(loaded.winter);
         }
         penndot_cameras = Some(load_penndot_cameras(&client));
     }
@@ -279,8 +283,10 @@ pub fn fetch(
         penndot: user.is_some() && pass.is_some(),
         ohgo: false,
         penndot_events: penndot_events.as_ref(),
+        penndot_planned: penndot_planned.as_ref(),
         penndot_winter: penndot_winter.as_ref(),
         penndot_cameras: penndot_cameras.as_ref(),
+        penndot_only: false,
         ohgo_incidents: None,
         ohgo_delays: None,
         chart_events: chart_events.as_ref(),
@@ -289,6 +295,70 @@ pub fn fetch(
         iowa_conditions: iowa_conditions.as_ref(),
         open511: open511.as_ref(),
         compass: compass.as_ref(),
+    });
+    Ok(FetchResult {
+        traffic: collected.traffic,
+        attribution: collected.attribution,
+        fetched_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        note: Some(collected.note),
+    })
+}
+
+/// PennDOT incidents, construction, closures, and winter conditions. No cameras.
+pub fn fetch_events(
+    source: &SourceConfig,
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> Result<FetchResult, super::SourceError> {
+    let (lat, lon) = crate::location::lookup_coords(&source.params, "lat", "lon").ok_or_else(|| {
+        super::SourceError::Message("Confirm a location before PennDOT events can load.".into())
+    })?;
+    if !in_world(lat, lon) {
+        return Err(super::SourceError::Message(
+            "Confirm a location before PennDOT events can load.".into(),
+        ));
+    }
+    let radius_mi = traffic_radius(source.params.get("radiusMi"));
+    let bounds = region_bounds(lat, lon, radius_mi);
+    let label = place_label(&source.params);
+    if !intersects(&bounds, &PENNDOT) {
+        return Ok(FetchResult {
+            traffic: empty_traffic(lat, lon, label, radius_mi, bounds),
+            attribution: "PennDOT 511".into(),
+            fetched_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            note: Some("This distance does not reach Pennsylvania, so there are no PennDOT events to show.".into()),
+        });
+    }
+    let user = secret(secrets, "penndot.username");
+    let pass = secret(secrets, "penndot.password");
+    let loaded = if let (Some(user), Some(pass)) = (user.as_deref(), pass.as_deref()) {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("CommandCenter/0.1 (personal traffic; +https://github.com/nlaero/CommandCenter)")
+            .timeout(std::time::Duration::from_secs(25))
+            .build()?;
+        Some(load_penndot_events(&client, user, pass))
+    } else {
+        None
+    };
+    let collected = collect_traffic(CollectArgs {
+        lat,
+        lon,
+        label,
+        radius_mi,
+        penndot: user.is_some() && pass.is_some(),
+        ohgo: false,
+        penndot_events: loaded.as_ref().map(|body| &body.events),
+        penndot_planned: loaded.as_ref().map(|body| &body.planned),
+        penndot_winter: loaded.as_ref().map(|body| &body.winter),
+        penndot_cameras: None,
+        ohgo_incidents: None,
+        ohgo_delays: None,
+        chart_events: None,
+        chart_closures: None,
+        iowa_events: None,
+        iowa_conditions: None,
+        open511: None,
+        compass: None,
+        penndot_only: true,
     });
     Ok(FetchResult {
         traffic: collected.traffic,
@@ -376,8 +446,10 @@ struct CollectArgs<'a> {
     penndot: bool,
     ohgo: bool,
     penndot_events: Option<&'a Result<Value, String>>,
+    penndot_planned: Option<&'a Result<Value, String>>,
     penndot_winter: Option<&'a Result<Value, String>>,
     penndot_cameras: Option<&'a Result<Value, String>>,
+    penndot_only: bool,
     ohgo_incidents: Option<&'a Result<Value, String>>,
     ohgo_delays: Option<&'a Result<Value, String>>,
     chart_events: Option<&'a Result<Value, String>>,
@@ -391,11 +463,21 @@ struct CollectArgs<'a> {
 fn collect_traffic(args: CollectArgs<'_>) -> Collected {
     let _radius = RadiusGuard::set(args.radius_mi);
     let bounds = region_bounds(args.lat, args.lon, args.radius_mi);
+    let ids = if args.penndot_only {
+        if intersects(&bounds, &PENNDOT) {
+            vec![FeedId::Penndot]
+        } else {
+            Vec::new()
+        }
+    } else {
+        feeds_for(&bounds)
+    };
+    let show_cameras = !args.penndot_only && ids.contains(&FeedId::Penndot);
     let mut reports = Vec::new();
     let mut events = Vec::new();
     let mut routine_omitted = 0;
     let mut live_names = Vec::new();
-    for id in feeds_for(&bounds) {
+    for id in ids {
         if id == FeedId::Penndot && !args.penndot {
             reports.push(report(id, "needs-credentials", Some(PENNDOT_NOTE.into())));
             continue;
@@ -417,7 +499,7 @@ fn collect_traffic(args: CollectArgs<'_>) -> Collected {
         routine_omitted += merged.routine_omitted;
         reports.push(report(id, merged.status, merged.detail));
     }
-    let camera_list = if feeds_for(&bounds).contains(&FeedId::Penndot) {
+    let camera_list = if show_cameras {
         read_cameras(args.penndot_cameras, args.lat, args.lon, args.radius_mi)
     } else {
         CameraList::empty()
@@ -523,14 +605,25 @@ fn merge_feed(name: &str, parts: &[Part], parsed: Vec<Parsed>) -> Merged {
     Merged {
         status: "live",
         detail: http_error.map(|err| format!("{name} {err}")),
-        events,
+        events: dedupe_events(events),
         routine_omitted,
     }
 }
 
+fn dedupe_events(events: Vec<TrafficEvent>) -> Vec<TrafficEvent> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for event in events {
+        if seen.insert(event.id.clone()) {
+            out.push(event);
+        }
+    }
+    out
+}
+
 fn parts_for(id: FeedId, args: &CollectArgs<'_>) -> Vec<Part> {
     match id {
-        FeedId::Penndot => json_parts(&[args.penndot_events, args.penndot_winter]),
+        FeedId::Penndot => json_parts(&[args.penndot_events, args.penndot_planned, args.penndot_winter]),
         FeedId::Ohgo => json_parts(&[args.ohgo_incidents, args.ohgo_delays]),
         FeedId::Chart => json_parts(&[args.chart_events, args.chart_closures]),
         FeedId::Iowa => json_parts(&[args.iowa_events, args.iowa_conditions]),
@@ -571,7 +664,7 @@ fn parse_penndot(body: Option<&Value>, lat: f64, lon: f64) -> Parsed {
     let mut events = Vec::new();
     let mut routine_omitted = 0;
     for row in rows {
-        if field(row, &["Condition"]).is_some() || field(row, &["ConditionID"]).is_some() {
+        if pd_field(row, "Condition").is_some() || pd_field(row, "ConditionID").is_some() {
             match winter_event(row, lat, lon) {
                 Winter::Routine => routine_omitted += 1,
                 Winter::Event(event) => events.push(event),
@@ -585,27 +678,27 @@ fn parse_penndot(body: Option<&Value>, lat: f64, lon: f64) -> Parsed {
 }
 
 fn penndot_event(row: &Value, lat: f64, lon: f64) -> Option<TrafficEvent> {
-    let reopened = field(row, &["ActualDateTimeOpened"]);
-    let lane = field(row, &["LaneStatus"]).unwrap_or_default().to_ascii_lowercase();
-    let kind_name = field(row, &["EventType"]).unwrap_or_default().to_ascii_lowercase();
+    let reopened = pd_field(row, "ActualDateTimeOpened");
+    let lane = pd_field(row, "LaneStatus").unwrap_or_default().to_ascii_lowercase();
+    let kind_name = pd_field(row, "EventType").unwrap_or_default().to_ascii_lowercase();
     if reopened.is_some() || lane == "open" || kind_name == "incident cleared" {
         return None;
     }
-    let from = lat_lon_pair(row.get("FromLocLatLong"));
-    let to = lat_lon_pair(row.get("ToLocLatLong"));
+    let from = lat_lon_pair(pd_raw(row, "FromLocLatLong"));
+    let to = lat_lon_pair(pd_raw(row, "ToLocLatLong"));
     let point = in_circle(lat, lon, &[
-        lat_lon_pair(row.get("IncidentLocLatLong")),
+        lat_lon_pair(pd_raw(row, "IncidentLocLatLong")),
         from,
         to,
         midpoint(from, to),
     ])?;
-    let facility = field(row, &["Facility"]);
-    let description = field(row, &["Description"]);
-    let id = field(row, &["EventID"]).unwrap_or_else(|| format!("{},{}", point.0, point.1));
+    let facility = pd_field(row, "Facility");
+    let description = pd_field(row, "Description");
+    let id = pd_field(row, "EventID").unwrap_or_else(|| format!("{},{}", point.0, point.1));
     let travel_lane = matches!(
         lane.as_str(),
         "closed" | "lane restriction" | "ramp closure" | "ramp restriction" | "traffic disruption"
-            | "speed restriction" | "vehicle restriction" | "no entry access"
+            | "speed restriction" | "vehicle restriction" | "hauler restriction" | "no entry access"
     );
     let crash = ["crash", "debris", "flood", "bridge outage", "disabled", "vehicle fire", "downed", "winter weather", "damaged roadway"]
         .iter()
@@ -617,12 +710,12 @@ fn penndot_event(row: &Value, lat: f64, lon: f64) -> Option<TrafficEvent> {
             kind: "incident".into(),
             severity: "info".into(),
             affects_travel: false,
-            summary: field(row, &["LaneStatus"]),
+            summary: pd_field(row, "LaneStatus"),
             road: facility,
-            direction: field(row, &["Direction"]),
+            direction: pd_field(row, "Direction"),
             lat: point.0,
             lon: point.1,
-            updated_at: field(row, &["LastUpdate"]).or_else(|| field(row, &["DateTimeVerified"])),
+            updated_at: pd_field(row, "LastUpdate").or_else(|| pd_field(row, "DateTimeVerified")),
             detail_url: Some("https://www.511pa.com/".into()),
             feed_name: FeedId::Penndot.name().into(),
         }));
@@ -642,7 +735,7 @@ fn penndot_event(row: &Value, lat: f64, lon: f64) -> Option<TrafficEvent> {
     } else {
         "incident"
     };
-    let summary = match (field(row, &["LaneStatus"]), field(row, &["AffectedLanes"])) {
+    let summary = match (pd_field(row, "LaneStatus"), pd_field(row, "AffectedLanes")) {
         (Some(a), Some(b)) => Some(format!("{a} · {b}")),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
@@ -650,16 +743,16 @@ fn penndot_event(row: &Value, lat: f64, lon: f64) -> Option<TrafficEvent> {
     };
     Some(make_event(TrafficEvent {
         id: format!("penndot:{id}"),
-        title: description.or_else(|| join_words(&[field(row, &["EventType"]), Some("on".into()), facility.clone()])).unwrap_or_else(|| "Road event".into()),
+        title: description.or_else(|| join_words(&[pd_field(row, "EventType"), Some("on".into()), facility.clone()])).unwrap_or_else(|| "Road event".into()),
         kind: kind.into(),
         severity: severity.into(),
         affects_travel: affects,
         summary,
         road: facility,
-        direction: field(row, &["Direction"]),
+        direction: pd_field(row, "Direction"),
         lat: point.0,
         lon: point.1,
-        updated_at: field(row, &["LastUpdate"]).or_else(|| field(row, &["CreateTime"])),
+        updated_at: pd_field(row, "LastUpdate").or_else(|| pd_field(row, "CreateTime")),
         detail_url: Some("https://www.511pa.com/".into()),
         feed_name: FeedId::Penndot.name().into(),
     }))
@@ -672,9 +765,9 @@ enum Winter {
 }
 
 fn winter_event(row: &Value, lat: f64, lon: f64) -> Winter {
-    let condition = field(row, &["Condition"]).unwrap_or_default();
-    let from = lat_lon_pair(row.get("FromLocLatLong"));
-    let to = lat_lon_pair(row.get("ToLocLatLong"));
+    let condition = pd_field(row, "Condition").unwrap_or_default();
+    let from = lat_lon_pair(pd_raw(row, "FromLocLatLong"));
+    let to = lat_lon_pair(pd_raw(row, "ToLocLatLong"));
     let Some(point) = in_circle(lat, lon, &[midpoint(from, to), from, to]) else {
         return Winter::Outside;
     };
@@ -683,24 +776,24 @@ fn winter_event(row: &Value, lat: f64, lon: f64) -> Winter {
         rank => Winter::Event(make_event(TrafficEvent {
             id: format!(
                 "penndot-winter:{}",
-                field(row, &["RoadSectionID"]).unwrap_or_else(|| format!("{},{}", point.0, point.1))
+                pd_field(row, "RoadSectionID").unwrap_or_else(|| format!("{},{}", point.0, point.1))
             ),
-            title: format!("{condition} · {}", field(row, &["Facility"]).unwrap_or_else(|| "road".into())),
+            title: format!("{condition} · {}", pd_field(row, "Facility").unwrap_or_else(|| "road".into())),
             kind: "condition".into(),
             severity: if rank == Rank::Alert { "alert" } else { "warn" }.into(),
             affects_travel: true,
             summary: Some(
-                [field(row, &["CountyName"]), field(row, &["FromLoc"]), field(row, &["ToLoc"])]
+                [pd_field(row, "CountyName"), pd_field(row, "FromLoc"), pd_field(row, "ToLoc")]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" · "),
             ),
-            road: field(row, &["Facility"]),
+            road: pd_field(row, "Facility"),
             direction: None,
             lat: point.0,
             lon: point.1,
-            updated_at: field(row, &["LastUpdate"]),
+            updated_at: pd_field(row, "LastUpdate"),
             detail_url: Some("https://www.511pa.com/".into()),
             feed_name: FeedId::Penndot.name().into(),
         })),
@@ -1386,6 +1479,57 @@ fn lat_lon_fields(row: &Value) -> Option<(f64, f64)> {
     if in_world(lat, lon) { Some((lat, lon)) } else { None }
 }
 
+fn pd_field(row: &Value, name: &str) -> Option<String> {
+    pd_raw(row, name).and_then(text_of)
+}
+
+fn pd_raw<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
+    let obj = row.as_object()?;
+    if let Some(value) = obj.get(name) {
+        return Some(value);
+    }
+    obj.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+struct PenndotBodies {
+    events: Result<Value, String>,
+    planned: Result<Value, String>,
+    winter: Result<Value, String>,
+}
+
+fn load_penndot_events(client: &reqwest::blocking::Client, user: &str, pass: &str) -> PenndotBodies {
+    PenndotBodies {
+        events: get_json(client, PENNDOT_LIVE, Auth::Basic { user, pass }),
+        planned: get_json(client, PENNDOT_PLANNED, Auth::Basic { user, pass }),
+        winter: get_json(client, PENNDOT_WINTER, Auth::Basic { user, pass }),
+    }
+}
+
+fn empty_traffic(lat: f64, lon: f64, label: Option<String>, radius_mi: f64, bounds: Box) -> TrafficPayload {
+    TrafficPayload {
+        lat,
+        lon,
+        label: label.and_then(|label| {
+            let trimmed = label.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        }),
+        radius_mi,
+        bounds: TrafficBounds {
+            south: bounds.south,
+            west: bounds.west,
+            north: bounds.north,
+            east: bounds.east,
+        },
+        feeds: Vec::new(),
+        events: Vec::new(),
+        routine_omitted: 0,
+        cameras: Vec::new(),
+        cameras_omitted: 0,
+    }
+}
+
 fn lat_lon_pair(value: Option<&Value>) -> Option<(f64, f64)> {
     let raw = text_of(value?)?;
     let mut parts = raw.split(',');
@@ -1894,7 +2038,9 @@ mod tests {
             penndot: true,
             ohgo: true,
             penndot_events: Some(&Ok(events)),
+            penndot_planned: None,
             penndot_winter: Some(&Ok(winter)),
+            penndot_only: false,
             ohgo_incidents: Some(&Ok(incidents)),
             ohgo_delays: Some(&Ok(delays)),
             chart_events: None,
@@ -1933,6 +2079,8 @@ mod tests {
             ohgo: false,
             penndot_events: None,
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             ohgo_incidents: None,
             ohgo_delays: None,
             chart_events: None,
@@ -1956,6 +2104,8 @@ mod tests {
             ohgo: false,
             penndot_events: None,
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             ohgo_incidents: None,
             ohgo_delays: None,
             chart_events: None,
@@ -1989,6 +2139,8 @@ mod tests {
             ohgo: false,
             penndot_events: None,
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             ohgo_incidents: None,
             ohgo_delays: None,
             chart_events: Some(&Ok(chart_events)),
@@ -2021,6 +2173,8 @@ mod tests {
             ohgo: false,
             penndot_events: None,
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             ohgo_incidents: None,
             ohgo_delays: None,
             chart_events: None,
@@ -2050,6 +2204,8 @@ mod tests {
             ohgo: false,
             penndot_events: None,
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             ohgo_incidents: None,
             ohgo_delays: None,
             chart_events: None,
@@ -2074,6 +2230,8 @@ mod tests {
             ohgo: false,
             penndot_events: None,
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             ohgo_incidents: None,
             ohgo_delays: None,
             chart_events: None,
@@ -2106,6 +2264,8 @@ mod tests {
             ohgo: false,
             penndot_events: Some(&Ok(near.clone())),
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             penndot_cameras: None,
             ohgo_incidents: None,
             ohgo_delays: None,
@@ -2135,6 +2295,8 @@ mod tests {
             ohgo: false,
             penndot_events: Some(&Ok(near)),
             penndot_winter: None,
+            penndot_planned: None,
+            penndot_only: false,
             penndot_cameras: Some(&Ok(cameras)),
             ohgo_incidents: None,
             ohgo_delays: None,
@@ -2153,5 +2315,57 @@ mod tests {
         assert_eq!(wide.traffic.cameras[0].views[0].image_url, "https://www.511pa.com/map/Cctv/55");
         assert!(wide.note.contains("opened from the list"));
         assert!(wide.attribution.contains("511PA cameras"));
+    }
+
+    #[test]
+    fn live_penndot_camel_case_includes_closures_and_drops_duplicates() {
+        let live = json!({"values": [
+            {"eventID": 581, "eventType": "roadwork", "facility": "HITE RD", "direction": "eastbound", "fromLocLatLong": "40.566278,-79.795637", "toLocLatLong": "40.570501,-79.790632", "laneStatus": "Lane Restriction", "description": "Roadwork on HITE RD eastbound.", "lastUpdate": "2019-08-27 14:31:55", "actualDateTimeOpened": ""},
+            {"eventID": 12, "eventType": "special event", "facility": "PA 28", "fromLocLatLong": "40.50,-79.90", "laneStatus": "Closed", "description": "Closed for an event."},
+            {"eventID": 13, "eventType": "other incident", "facility": "I-79", "fromLocLatLong": "40.48,-79.84", "laneStatus": "hauler restriction", "description": "Hauler restriction on I-79."},
+            {"eventID": 14, "eventType": "incident cleared", "facility": "US 22", "fromLocLatLong": "40.45,-79.80", "laneStatus": "open", "description": "Cleared"}
+        ]});
+        let planned = json!({"values": [
+            {"eventID": 581, "eventType": "roadwork", "facility": "HITE RD", "fromLocLatLong": "40.566278,-79.795637", "laneStatus": "Closed", "description": "Duplicate of the live event."},
+            {"eventID": 15, "eventType": "special event", "facility": "PA 8", "fromLocLatLong": "40.49,-79.86", "laneStatus": "Closed", "description": "Planned closure."}
+        ]});
+        let winter = json!({"values": [
+            {"roadSectionID": 4, "facility": "I-80", "condition": "Clear", "conditionID": 1, "fromLocLatLong": "40.50,-79.90", "toLocLatLong": "40.51,-79.88"},
+            {"roadSectionID": 5, "facility": "I-79", "condition": "Snow Packed/Significant Snow Cover", "conditionID": 4, "fromLocLatLong": "40.52,-80.02", "toLocLatLong": "40.56,-80.08"}
+        ]});
+        let collected = collect_traffic(CollectArgs {
+            lat: 40.475,
+            lon: -79.835,
+            label: None,
+            radius_mi: 80.0,
+            penndot: true,
+            ohgo: false,
+            penndot_events: Some(&Ok(live)),
+            penndot_planned: Some(&Ok(planned)),
+            penndot_winter: Some(&Ok(winter)),
+            penndot_cameras: None,
+            penndot_only: true,
+            ohgo_incidents: None,
+            ohgo_delays: None,
+            chart_events: None,
+            chart_closures: None,
+            iowa_events: None,
+            iowa_conditions: None,
+            open511: None,
+            compass: None,
+        });
+        let events = &collected.traffic.events;
+        assert_eq!(event_by(events, "penndot:581").unwrap().kind, "roadwork");
+        assert_eq!(event_by(events, "penndot:581").unwrap().severity, "warn");
+        assert_eq!(events.iter().filter(|event| event.id == "penndot:581").count(), 1);
+        assert_eq!(event_by(events, "penndot:12").unwrap().kind, "closure");
+        assert_eq!(event_by(events, "penndot:12").unwrap().severity, "alert");
+        assert!(event_by(events, "penndot:13").unwrap().affects_travel);
+        assert!(event_by(events, "penndot:14").is_none());
+        assert_eq!(event_by(events, "penndot:15").unwrap().kind, "closure");
+        assert!(event_by(events, "penndot-winter:4").is_none());
+        assert_eq!(event_by(events, "penndot-winter:5").unwrap().severity, "alert");
+        assert!(collected.traffic.cameras.is_empty());
+        assert_eq!(collected.traffic.routine_omitted, 1);
     }
 }

@@ -2,7 +2,7 @@ import { withAuth } from "./auth";
 import { AUTH_IN_APP } from "./authFeature";
 import { PENN_HILLS_FEED, isPennHillsPreset } from "./broadcastifyPreset";
 import { confirmedPlaceLabel, isMissingParam, readCoords } from "./location";
-import { fetchPenndotCameraPayload, fetchTrafficPayload, trafficRadius } from "./traffic";
+import { fetchPenndotCameraPayload, fetchPenndotEventPayload, fetchTrafficPayload, trafficRadius } from "./traffic";
 import { rollingPanelRefusal } from "./rolling";
 import { isWatchType } from "./watchTypes";
 import { fetchNewsInBrowser } from "./news";
@@ -496,18 +496,23 @@ function buildScope(
 async function browserFetchTraffic(source: SourceConfig): Promise<SourcePayload> {
   const coords = readCoords(source.params, "lat", "lon");
   if (!coords) {
-    throw new Error("Confirm a location before traffic can load.");
+    throw new Error(
+      source.type === "traffic.penndot"
+        ? "Confirm a location before PennDOT events can load."
+        : "Confirm a location before traffic can load.",
+    );
   }
-  const result = await fetchTrafficPayload(
-    {
-      lat: coords.lat,
-      lon: coords.lon,
-      label: confirmedPlaceLabel(source.params) ?? undefined,
-    },
-    readBrowserSecrets(),
-    undefined,
-    trafficRadius(source.params.radiusMi),
-  );
+  const place = {
+    lat: coords.lat,
+    lon: coords.lon,
+    label: confirmedPlaceLabel(source.params) ?? undefined,
+  };
+  const secrets = readBrowserSecrets();
+  const serverAuth = isPiWebBuild();
+  const result =
+    source.type === "traffic.penndot"
+      ? await fetchPenndotEventPayload(place, secrets, source.params.radiusMi, undefined, serverAuth)
+      : await fetchTrafficPayload(place, secrets, undefined, trafficRadius(source.params.radiusMi), serverAuth);
   return {
     sourceId: "browser",
     typeId: source.type,
@@ -725,7 +730,7 @@ export async function fetchSourcePayload(
       const payload = browserFetchX(src);
       return { ...payload, sourceId };
     }
-    if (src.type === "traffic.roads") {
+    if (src.type === "traffic.roads" || src.type === "traffic.penndot") {
       const payload = await browserFetchTraffic(src);
       return { ...payload, sourceId };
     }

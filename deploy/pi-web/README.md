@@ -59,6 +59,13 @@ sudo chown -R nlaero:nlaero /opt/command-center-web
 echo 'CC_WEB_UNLOCK_PASSWORD=…' | sudo tee /etc/command-center-web.env
 sudo chmod 600 /etc/command-center-web.env
 
+# PennDOT event feed, optional. Put the names in that same env file.
+# Leave the values unset in git:
+#   CC_PENNDOT_USERNAME
+#   CC_PENNDOT_PASSWORD
+# The traffic panel and the PennDOT events panel both use them.
+# Public 511PA camera stills do not.
+
 # place dist/ + server.mjs under /opt/command-center-web/
 sudo cp deploy/pi-web/command-center-web.service /etc/systemd/system/
 sudo systemctl daemon-reload

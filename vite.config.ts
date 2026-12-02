@@ -7,6 +7,17 @@ import { isAllowedNewsUrl, NEWS_USER_AGENT } from "./src/lib/news.ts";
 
 const host = process.env.TAURI_DEV_HOST;
 
+/** Pi web reads the event-feed account from the environment. A browser preview can still send its own header. */
+function penndotProxyAuthorization(clientAuthorization: string | undefined): string {
+  const user = (process.env.CC_PENNDOT_USERNAME || "").trim();
+  const pass = process.env.CC_PENNDOT_PASSWORD || "";
+  if (user && pass.trim()) {
+    return `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`;
+  }
+  if (clientAuthorization?.trim()) return clientAuthorization;
+  return "";
+}
+
 /** Browser UI mock only: fetch free providers server-side (avoids browser CORS on cache headers). */
 function browserProxy(): Plugin {
   const routes: Record<string, string> = {
@@ -21,7 +32,7 @@ function browserProxy(): Plugin {
     "/proxy/nominatim": "https://nominatim.openstreetmap.org",
     "/proxy/geocode": "https://geocoding-api.open-meteo.com",
     "/proxy/ipwho": "https://ipwho.is",
-    "/proxy/penndot": "https://gisdata.penndot.pa.gov",
+    "/proxy/penndot": "https://eventsdata.dot.pa.gov",
     "/proxy/511pa": "https://www.511pa.com",
     "/proxy/ohgo": "https://publicapi.ohgo.com",
     "/proxy/chart": "https://chartexp1.sha.maryland.gov",
@@ -61,7 +72,20 @@ function browserProxy(): Plugin {
           if (prefix === "/proxy/511pa") {
             headers["x-requested-with"] = "XMLHttpRequest";
           }
-          if (prefix === "/proxy/penndot" || prefix === "/proxy/ohgo") {
+          if (prefix === "/proxy/penndot") {
+            const authorization = penndotProxyAuthorization(
+              typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+            );
+            if (!authorization) {
+              res.statusCode = 401;
+              res.setHeader("x-cc-auth", "missing");
+              res.setHeader("cache-control", "no-store");
+              res.end();
+              return;
+            }
+            headers.authorization = authorization;
+          }
+          if (prefix === "/proxy/ohgo") {
             const authorization = req.headers.authorization;
             if (typeof authorization === "string" && authorization.trim()) {
               headers.authorization = authorization;

@@ -36,6 +36,7 @@ export function panelTitleFor(
     adapter.typeId === "storms.spc" ||
     adapter.typeId === "lightning.glm" ||
     adapter.typeId === "traffic.roads" ||
+    adapter.typeId === "traffic.penndot" ||
     adapter.typeId === "camera.penndot"
   ) {
     const place = confirmedPlaceLabel(params);
@@ -53,7 +54,12 @@ export function panelLayoutFor(
   if (typeId === "weather.openmeteo") {
     return { i: panelId, x: 0, y: yMax, w: 28, h: 32, minW: 16, minH: 18 };
   }
-  if (typeId === "usgs.earthquake" || typeId === "traffic.roads" || typeId === "camera.penndot") {
+  if (
+    typeId === "usgs.earthquake" ||
+    typeId === "traffic.roads" ||
+    typeId === "traffic.penndot" ||
+    typeId === "camera.penndot"
+  ) {
     return { i: panelId, x: 0, y: yMax, w: 32, h: 34, minW: 18, minH: 18 };
   }
   if (typeId === "noaa.space") {
