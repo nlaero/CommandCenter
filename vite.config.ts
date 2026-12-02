@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { captionFailureText, transcribeClip } from "./scripts/local-captions.mjs";
+import { cctvStillHeaders, isCctvStillRequest } from "./deploy/pi-web/cctv-still.mjs";
 import { penndotAccountConfigured, penndotEventUrl } from "./deploy/pi-web/penndot-proxy.mjs";
 import { loadTrafficFlow } from "./deploy/pi-web/tomtom-flow-server.mjs";
 import { isAllowedNewsUrl, NEWS_USER_AGENT } from "./src/lib/news.ts";
@@ -104,6 +105,7 @@ function browserProxy(): Plugin {
             return;
           }
         }
+        const still = prefix === "/proxy/511pa" && isCctvStillRequest(url);
         try {
           const headers: Record<string, string> = {
             "user-agent":
@@ -118,8 +120,12 @@ function browserProxy(): Plugin {
           };
           const ifNoneMatch = req.headers["if-none-match"];
           const ifModifiedSince = req.headers["if-modified-since"];
-          if (typeof ifNoneMatch === "string") headers["if-none-match"] = ifNoneMatch;
-          if (typeof ifModifiedSince === "string") headers["if-modified-since"] = ifModifiedSince;
+          if (!still && typeof ifNoneMatch === "string") headers["if-none-match"] = ifNoneMatch;
+          if (!still && typeof ifModifiedSince === "string") headers["if-modified-since"] = ifModifiedSince;
+          if (still) {
+            headers["cache-control"] = "no-cache";
+            headers.pragma = "no-cache";
+          }
           if (prefix === "/proxy/511pa") {
             headers["x-requested-with"] = "XMLHttpRequest";
           }
@@ -140,6 +146,22 @@ function browserProxy(): Plugin {
             res.setHeader("content-type", "application/json");
             res.setHeader("cache-control", "no-store");
             res.end(JSON.stringify({ message: "PennDOT event feed redirected." }));
+            return;
+          }
+          if (still) {
+            if (upstreamRes.status === 304) {
+              await upstreamRes.body?.cancel();
+              res.statusCode = 502;
+              res.setHeader("content-type", "application/json");
+              res.setHeader("cache-control", "no-store");
+              res.end(JSON.stringify({ message: "PennDOT camera still was not modified." }));
+              return;
+            }
+            res.statusCode = upstreamRes.status;
+            for (const [name, value] of Object.entries(cctvStillHeaders(upstreamRes.headers.get("content-type")))) {
+              res.setHeader(name, value);
+            }
+            res.end(Buffer.from(await upstreamRes.arrayBuffer()));
             return;
           }
           res.statusCode = upstreamRes.status;

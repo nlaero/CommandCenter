@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
 import { fetchSourcePayload } from "../lib/api";
 import {
   cameraCount,
@@ -7,6 +7,7 @@ import {
   camerasRotate,
   visibleCameras,
 } from "../lib/penndotCameras";
+import { TRAFFIC_STILL_REFRESH_MS } from "../lib/traffic";
 import type { SourceConfig, SourcePayload, TrafficCamera } from "../types";
 import { TrafficStill } from "./TrafficStill";
 
@@ -32,6 +33,8 @@ export function PenndotCameraPanel({ sourceId, source, configRevision = 0 }: Pro
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [index, setIndex] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [pausedCameraId, setPausedCameraId] = useState<string | null>(null);
   const [stamp, setStamp] = useState(() => Date.now());
 
   useEffect(() => {
@@ -70,13 +73,21 @@ export function PenndotCameraPanel({ sourceId, source, configRevision = 0 }: Pro
   }, [placeKey, count]);
 
   useEffect(() => {
-    if (!rotate) return;
-    const timer = window.setInterval(() => setIndex((current) => current + 1), seconds * 1000);
-    return () => window.clearInterval(timer);
-  }, [rotate, seconds, placeKey, count]);
+    if (rotate) return;
+    setPaused(false);
+    setPausedCameraId(null);
+  }, [rotate]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setStamp(Date.now()), 60_000);
+    // Pausing clears this timer and leaves the current cameras up.
+    // Unpause starts the same interval again from those cameras.
+    if (!rotate || paused) return;
+    const timer = window.setInterval(() => setIndex((current) => current + 1), seconds * 1000);
+    return () => window.clearInterval(timer);
+  }, [rotate, paused, seconds, placeKey, count]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setStamp(Date.now()), TRAFFIC_STILL_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -84,12 +95,25 @@ export function PenndotCameraPanel({ sourceId, source, configRevision = 0 }: Pro
   const columns = cameraGridColumns(visible.length);
   const rows = Math.max(1, Math.ceil(visible.length / columns));
   const radius = payload?.traffic?.radiusMi;
+  const rotationPaused = paused && rotate;
+  const popupCameraId =
+    rotationPaused && pausedCameraId && visible.some((camera) => camera.id === pausedCameraId)
+      ? pausedCameraId
+      : rotationPaused
+        ? (visible[0]?.id ?? null)
+        : null;
+
+  function pauseOn(cameraId: string) {
+    if (!rotate) return;
+    setPaused(true);
+    setPausedCameraId(cameraId);
+  }
 
   return (
     <div className="penndot-panel">
       <div className="incident-toolbar">
         <span className="incident-live">
-          <span className="live-dot" aria-hidden />
+          <span className={`live-dot${rotationPaused ? " is-paused" : ""}`} aria-hidden />
           PennDOT
         </span>
         <span className="incident-meta">
@@ -97,9 +121,11 @@ export function PenndotCameraPanel({ sourceId, source, configRevision = 0 }: Pro
           {payload?.traffic?.label ? `${payload.traffic.label} · ` : null}
           {radius ? `${radius} mi · ` : null}
           {cameras.length
-            ? rotate
-              ? `Rotating ${visible.length} of ${cameras.length} every ${seconds}s`
-              : `${visible.length} of ${cameras.length} on screen`
+            ? rotationPaused
+              ? `Rotation paused · ${visible.length} of ${cameras.length}`
+              : rotate
+                ? `Rotating ${visible.length} of ${cameras.length} every ${seconds}s`
+                : `${visible.length} of ${cameras.length} on screen`
             : null}
         </span>
       </div>
@@ -114,7 +140,18 @@ export function PenndotCameraPanel({ sourceId, source, configRevision = 0 }: Pro
           }}
         >
           {visible.map((camera) => (
-            <CameraCell key={camera.id} camera={camera} stamp={stamp} />
+            <CameraCell
+              key={camera.id}
+              camera={camera}
+              stamp={stamp}
+              pausable={rotate}
+              pausedHere={popupCameraId === camera.id}
+              onPause={() => pauseOn(camera.id)}
+              onResume={() => {
+                setPaused(false);
+                setPausedCameraId(null);
+              }}
+            />
           ))}
         </div>
       ) : (
@@ -127,24 +164,83 @@ export function PenndotCameraPanel({ sourceId, source, configRevision = 0 }: Pro
   );
 }
 
-function CameraCell({ camera, stamp }: { camera: TrafficCamera; stamp: number }) {
+function CameraCell({
+  camera,
+  stamp,
+  pausable,
+  pausedHere,
+  onPause,
+  onResume,
+}: {
+  camera: TrafficCamera;
+  stamp: number;
+  pausable: boolean;
+  pausedHere: boolean;
+  onPause: () => void;
+  onResume: () => void;
+}) {
   const [viewIndex, setViewIndex] = useState(0);
   const [broken, setBroken] = useState(false);
+  const resumeRef = useRef<HTMLButtonElement>(null);
+  const pauseLabelId = useId();
   const view = camera.views[viewIndex] ?? camera.views[0];
   const place = [camera.road, camera.county].filter(Boolean).join(" · ");
+
+  useEffect(() => {
+    if (pausedHere) resumeRef.current?.focus();
+  }, [pausedHere]);
+
+  function onCellClick(event: MouseEvent<HTMLElement>) {
+    if (!pausable) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest("button, a, .penndot-pause")) return;
+    onPause();
+  }
+
   return (
-    <figure className="penndot-cell">
-      {view && !broken ? (
-        <TrafficStill
-          key={view.id}
-          src={`${view.imageUrl}?t=${Math.floor(stamp / 60_000)}`}
-          onError={() => setBroken(true)}
-        />
-      ) : (
-        <div className="traffic-video-fit">
-          <div className="penndot-missing">This camera did not return a picture.</div>
-        </div>
-      )}
+    <figure
+      className={`penndot-cell${pausable ? " is-pausable" : ""}${pausedHere ? " is-paused" : ""}`}
+      onClick={onCellClick}
+    >
+      <div className={`penndot-picture${pausedHere ? " is-paused" : ""}`}>
+        {view && !broken ? (
+          <TrafficStill
+            key={view.id}
+            imageUrl={view.imageUrl}
+            stamp={stamp}
+            onError={() => setBroken(true)}
+          />
+        ) : (
+          <div className="traffic-video-fit">
+            <div className="penndot-missing">This camera did not return a picture.</div>
+          </div>
+        )}
+        {pausable && !pausedHere ? (
+          <button
+            type="button"
+            className="penndot-pause-hit"
+            aria-label={`Pause rotation on ${camera.name}`}
+            onClick={onPause}
+          />
+        ) : null}
+        {pausedHere ? (
+          <div className="penndot-pause" role="dialog" aria-labelledby={pauseLabelId}>
+            <p id={pauseLabelId}>Rotation is paused</p>
+            <button
+              ref={resumeRef}
+              type="button"
+              className="btn penndot-pause-btn"
+              onClick={(event) => {
+                event.stopPropagation();
+                onResume();
+              }}
+            >
+              Unpause
+            </button>
+          </div>
+        ) : null}
+      </div>
       <figcaption>
         <span className="penndot-name">{camera.name}</span>
         {place ? <span className="penndot-place">{place}</span> : null}

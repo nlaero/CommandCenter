@@ -19,6 +19,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { cctvStillHeaders, isCctvStillRequest } from "./cctv-still.mjs";
 import { penndotAccountConfigured, penndotEventUrl } from "./penndot-proxy.mjs";
 import { savedFlowPlaceKeys } from "./tomtom-flow.mjs";
 import { loadTrafficFlow } from "./tomtom-flow-server.mjs";
@@ -232,6 +233,7 @@ async function proxyData(req, res, prefix, targetBase, url) {
       return;
     }
   }
+  const still = prefix === "/proxy/511pa" && isCctvStillRequest(url);
   const headers = {
     "user-agent":
       prefix === "/proxy/usgs"
@@ -243,11 +245,15 @@ async function proxyData(req, res, prefix, targetBase, url) {
             : "CommandCenter-pi-web/0.1",
     accept: req.headers.accept || "*/*",
   };
-  if (typeof req.headers["if-none-match"] === "string") {
+  if (!still && typeof req.headers["if-none-match"] === "string") {
     headers["if-none-match"] = req.headers["if-none-match"];
   }
-  if (typeof req.headers["if-modified-since"] === "string") {
+  if (!still && typeof req.headers["if-modified-since"] === "string") {
     headers["if-modified-since"] = req.headers["if-modified-since"];
+  }
+  if (still) {
+    headers["cache-control"] = "no-cache";
+    headers.pragma = "no-cache";
   }
   if (prefix === "/proxy/511pa") headers["x-requested-with"] = "XMLHttpRequest";
   if (penndotAuthorization) headers.authorization = penndotAuthorization;
@@ -261,6 +267,19 @@ async function proxyData(req, res, prefix, targetBase, url) {
   if (prefix === "/proxy/penndot" && upstreamRes.status >= 300 && upstreamRes.status < 400) {
     await upstreamRes.body?.cancel();
     json(res, 502, { message: "PennDOT event feed redirected." });
+    return;
+  }
+  if (still) {
+    if (upstreamRes.status === 304) {
+      await upstreamRes.body?.cancel();
+      json(res, 502, { message: "PennDOT camera still was not modified." });
+      return;
+    }
+    res.statusCode = upstreamRes.status;
+    for (const [name, value] of Object.entries(cctvStillHeaders(upstreamRes.headers.get("content-type")))) {
+      res.setHeader(name, value);
+    }
+    res.end(Buffer.from(await upstreamRes.arrayBuffer()));
     return;
   }
   res.statusCode = upstreamRes.status;

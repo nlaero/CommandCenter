@@ -477,6 +477,7 @@ node --experimental-strip-types src/lib/spaceWeather.test.ts
 node --experimental-strip-types src/lib/traffic.test.ts
 node --experimental-strip-types src/lib/tomtomFlow.test.ts
 node deploy/pi-web/tomtom-flow.test.mjs
+node deploy/pi-web/cctv-still.test.mjs
 node --experimental-strip-types src/lib/penndotCameras.test.ts
 node --experimental-strip-types src/lib/feedCaptions.test.ts
 node --experimental-strip-types src/lib/localAudio.test.ts

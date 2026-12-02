@@ -112,6 +112,84 @@ export function milesBetween(lat1: number, lon1: number, lat2: number, lon2: num
   return 2 * r * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
+/** How often an open still asks for a new frame. 511PA keeps one for about a minute. */
+export const TRAFFIC_STILL_REFRESH_MS = 60_000;
+
+/** A new travel alert opens a camera within this distance. */
+export const CAMERA_ALERT_MILES = 2;
+
+const CCTV_STILL_URL = /^https:\/\/www\.511pa\.com\/map\/Cctv\/(\d+)$/;
+
+/**
+ * Address for one still refresh.
+ * The Pi loads 511PA snapshots from this server. The public CDN ignores a query
+ * and the browser will keep the first picture if that response is cacheable.
+ */
+export function trafficStillSrc(imageUrl: string, stamp: number, proxy = false): string {
+  const minute = Math.floor(stamp / TRAFFIC_STILL_REFRESH_MS);
+  const match = proxy ? CCTV_STILL_URL.exec(imageUrl) : null;
+  if (match) return `/proxy/511pa/map/Cctv/${match[1]}?t=${minute}`;
+  const joiner = imageUrl.includes("?") ? "&" : "?";
+  return `${imageUrl}${joiner}t=${minute}`;
+}
+
+/** Alerts already on screen when the panel started watching. Later ones can open a camera. */
+export type CameraAlertWatch = {
+  primed: boolean;
+  seen: Set<string>;
+};
+
+/** A travel alert that showed up after the panel was already watching, with a camera close by. */
+export function arrivingCameraAlert(
+  watch: CameraAlertWatch,
+  events: TrafficEvent[],
+  cameras: TrafficCamera[],
+): { event: TrafficEvent; camera: TrafficCamera } | null {
+  const alerts = events.filter(
+    (event) => event.affectsTravel && (event.severity === "warn" || event.severity === "alert"),
+  );
+  if (!watch.primed) {
+    for (const event of alerts) watch.seen.add(event.id);
+    watch.primed = true;
+    return null;
+  }
+  const fresh: TrafficEvent[] = [];
+  for (const event of alerts) {
+    if (!watch.seen.has(event.id)) fresh.push(event);
+    watch.seen.add(event.id);
+  }
+  let chosen: { event: TrafficEvent; camera: TrafficCamera; miles: number } | null = null;
+  for (const event of fresh) {
+    const near = nearestCamera(event, cameras);
+    if (!near) continue;
+    if (
+      !chosen ||
+      severityRank(event.severity) < severityRank(chosen.event.severity) ||
+      (severityRank(event.severity) === severityRank(chosen.event.severity) &&
+        (near.miles < chosen.miles || (near.miles === chosen.miles && event.id < chosen.event.id)))
+    ) {
+      chosen = { event, camera: near.camera, miles: near.miles };
+    }
+  }
+  return chosen ? { event: chosen.event, camera: chosen.camera } : null;
+}
+
+function nearestCamera(
+  event: TrafficEvent,
+  cameras: TrafficCamera[],
+): { camera: TrafficCamera; miles: number } | null {
+  let best: { camera: TrafficCamera; miles: number } | null = null;
+  for (const camera of cameras) {
+    if (camera.views.length === 0) continue;
+    const miles = milesBetween(event.lat, event.lon, camera.lat, camera.lon);
+    if (miles > CAMERA_ALERT_MILES) continue;
+    if (!best || miles < best.miles || (miles === best.miles && camera.id < best.camera.id)) {
+      best = { camera, miles };
+    }
+  }
+  return best;
+}
+
 export function feedsFor(bounds: TrafficBounds): TrafficFeedId[] {
   const ids: TrafficFeedId[] = [];
   if (boxesIntersect(bounds, PENNDOT)) ids.push("penndot");
