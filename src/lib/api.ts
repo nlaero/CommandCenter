@@ -493,7 +493,7 @@ function buildScope(
   };
 }
 
-async function browserFetchTraffic(source: SourceConfig): Promise<SourcePayload> {
+async function browserFetchTraffic(source: SourceConfig, overrides: Record<string, unknown> = {}): Promise<SourcePayload> {
   const coords = readCoords(source.params, "lat", "lon");
   if (!coords) {
     throw new Error(
@@ -512,7 +512,14 @@ async function browserFetchTraffic(source: SourceConfig): Promise<SourcePayload>
   const result =
     source.type === "traffic.penndot"
       ? await fetchPenndotEventPayload(place, secrets, source.params.radiusMi, undefined, serverAuth)
-      : await fetchTrafficPayload(place, secrets, undefined, trafficRadius(source.params.radiusMi), serverAuth);
+      : await fetchTrafficPayload(
+          place,
+          secrets,
+          undefined,
+          trafficRadius(source.params.radiusMi),
+          serverAuth,
+          overrides.trafficPart !== "events",
+        );
   return {
     sourceId: "browser",
     typeId: source.type,
@@ -731,7 +738,7 @@ export async function fetchSourcePayload(
       return { ...payload, sourceId };
     }
     if (src.type === "traffic.roads" || src.type === "traffic.penndot") {
-      const payload = await browserFetchTraffic(src);
+      const payload = await browserFetchTraffic(src, overrides);
       return { ...payload, sourceId };
     }
     if (src.type === "camera.penndot") {

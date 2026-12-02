@@ -351,6 +351,7 @@ export async function fetchTrafficPayload(
   get: (url: string, init?: RequestInit) => Promise<Response> = (url, init) => fetch(url, init),
   radiusInput?: unknown,
   serverAuth = false,
+  includeCameras = true,
 ): Promise<{ traffic: TrafficPayload; attribution: string; note: string }> {
   const radiusMi = trafficRadius(radiusInput);
   const bounds = regionBounds(place.lat, place.lon, radiusMi);
@@ -425,7 +426,7 @@ export async function fetchTrafficPayload(
       })(),
     );
   }
-  if (needed.has("penndot")) {
+  if (includeCameras && needed.has("penndot")) {
     jobs.push(
       loadPenndotCameraRecords(get).then((body) => {
         bodies.penndotCameras = body;
@@ -766,26 +767,124 @@ function parsePenndot(body: unknown, lat: number, lon: number): ParseResult {
 const PENNDOT_EVENT_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Live and planned rows older than a day leave the list.
- * An active closure stays until the feed stops reporting it.
- * A row with no usable time stays, rather than being hidden.
+ * Alerts and incidents stay when they were touched in the last day.
+ * A row with no usable time is not treated as active.
+ * A future stamp counts only when it falls inside that same day.
  */
 function penndotCurrent(row: Record<string, unknown>, now = Date.now()): boolean {
+  const touched = newestPenndotTime(row, ["LastUpdate", "DateTimeVerified", "CreateTime"]);
+  const when = touched ?? newestPenndotTime(row, ["DateTimeEventOccurs", "DateTimeNotified"]);
+  if (when == null) return false;
+  const delta = when - now;
+  if (delta > 0) return delta <= PENNDOT_EVENT_MS;
+  return -delta <= PENNDOT_EVENT_MS;
+}
+
+function newestPenndotTime(row: Record<string, unknown>, names: string[]): number | null {
   let newest: number | null = null;
-  for (const name of ["LastUpdate", "DateTimeVerified", "CreateTime"]) {
-    const raw = text(pd(row, name));
-    if (!raw) continue;
-    const ms = parsePenndotTime(raw);
+  for (const name of names) {
+    const ms = parsePenndotTime(text(pd(row, name)) ?? "");
     if (ms == null) continue;
     if (newest == null || ms > newest) newest = ms;
   }
-  if (newest == null) return true;
-  if (newest > now) return true;
-  return now - newest <= PENNDOT_EVENT_MS;
+  return newest;
 }
 
 function penndotActiveClosure(lane: string, kindName: string): boolean {
   return lane === "closed" || lane === "ramp closure" || lane === "no entry access" || kindName === "bridge outage";
+}
+
+/** The live feed includes these keys. A planned row does not, even when its lane is closed. */
+function penndotLiveRow(row: Record<string, unknown>): boolean {
+  return pd(row, "ActualDateTimeOpened") !== undefined || pd(row, "DateTimeVerified") !== undefined;
+}
+
+function repetitionDetails(row: Record<string, unknown>): Record<string, unknown> | null {
+  return record(pd(row, "EventRepetitionDetails"));
+}
+
+function scheduleEnded(row: Record<string, unknown>, now: number): boolean {
+  const rep = repetitionDetails(row);
+  if (!rep) return false;
+  const raw = text(pd(rep, "EndDate"));
+  const end = raw ? parsePenndotTime(raw) : null;
+  if (end == null || !raw) return false;
+  const until = dateOnly(raw) ? end + PENNDOT_EVENT_MS - 1 : end;
+  return until < now;
+}
+
+/** A planned closure whose dates include now is still reported as closed. */
+function scheduleIncludesNow(row: Record<string, unknown>, now: number): boolean {
+  const rep = repetitionDetails(row);
+  if (!rep) return false;
+  const startRaw = text(pd(rep, "StartDate"));
+  const endRaw = text(pd(rep, "EndDate"));
+  const start = startRaw ? parsePenndotTime(startRaw) : null;
+  const end = endRaw ? parsePenndotTime(endRaw) : null;
+  if (start == null || end == null || !endRaw) return false;
+  const until = dateOnly(endRaw) ? end + PENNDOT_EVENT_MS - 1 : end;
+  if (now < start || now > until) return false;
+  const occurs = text(pd(rep, "Occurs"));
+  if (occurs && !occursToday(occurs, now)) return false;
+  const startMin = clockMinutes(text(pd(rep, "DailyStartTime")) ?? "");
+  const endMin = clockMinutes(text(pd(rep, "DailyEndTime")) ?? "");
+  if (startMin == null || endMin == null) return true;
+  const minute = minutesOfDay(now);
+  if (endMin >= startMin) return minute >= startMin && minute <= endMin;
+  return minute >= startMin || minute <= endMin;
+}
+
+function occursToday(occurs: string, now: number): boolean {
+  const value = occurs.trim().toLowerCase();
+  if (!value || value === "n/a" || value === "daily") return true;
+  const weekday = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "long" })
+    .format(new Date(now))
+    .toLowerCase();
+  if (value === "weekdays") return weekday !== "saturday" && weekday !== "sunday";
+  if (value === "weekends") return weekday === "saturday" || weekday === "sunday";
+  return value.includes(weekday);
+}
+
+function minutesOfDay(now: number): number {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(now)).map((part) => [part.type, part.value]));
+  let hour = Number(parts.hour);
+  if (hour === 24) hour = 0;
+  return hour * 60 + Number(parts.minute);
+}
+
+function clockMinutes(raw: string): number | null {
+  const match = /^(\d{1,2}):(\d{2})(?:\s*([AaPp][Mm]))?$/.exec(raw.trim());
+  if (!match) return null;
+  let hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (match[3]) {
+    const pm = match[3].toLowerCase() === "pm";
+    if (hour === 12) hour = pm ? 12 : 0;
+    else if (pm) hour += 12;
+  }
+  if (hour > 23 || minute > 59) return null;
+  return hour * 60 + minute;
+}
+
+function dateOnly(raw: string): boolean {
+  const trimmed = raw.trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) || /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(trimmed);
+}
+
+/**
+ * Keep an alert or incident that is still active, or a road the feed still reports closed.
+ * Ended plans, cleared rows, and anything without a usable recent time leave.
+ */
+function penndotListed(row: Record<string, unknown>, lane: string, kindName: string, now = Date.now()): boolean {
+  if (penndotCleared(row, lane, kindName) || scheduleEnded(row, now)) return false;
+  if (penndotActiveClosure(lane, kindName) && (penndotLiveRow(row) || scheduleIncludesNow(row, now))) return true;
+  return penndotCurrent(row, now);
 }
 
 /** The feed marks a cleared alert or incident. A closed road is not this. */
@@ -796,32 +895,68 @@ function penndotCleared(row: Record<string, unknown>, lane: string, kindName: st
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
-  return /cleared|cancel|expired|resolved|inactive/.test(status);
+  return /cleared|cancel|expired|resolved|inactive|completed|ended|archived|lifted/.test(status);
 }
 
-/** Pennsylvania civil time when the feed omits a zone. */
+/** Pennsylvania civil time when the feed omits a zone. Winter rows use M/D/YYYY h:mm AM. */
 function parsePenndotTime(value: string): number | null {
   const trimmed = value.trim();
-  if (!trimmed) return null;
+  if (!trimmed || /^n\/?a$/i.test(trimmed)) return null;
   if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
     const parsed = Date.parse(trimmed);
     return Number.isFinite(parsed) ? parsed : null;
   }
-  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(trimmed);
-  if (!match) {
+  const ampm = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm]))?$/.exec(trimmed);
+  if (ampm) {
+    let hour = ampm[4] == null ? 0 : Number(ampm[4]);
+    const minute = ampm[5] == null ? 0 : Number(ampm[5]);
+    const second = ampm[6] == null ? 0 : Number(ampm[6]);
+    if (ampm[7]) {
+      const pm = ampm[7].toLowerCase() === "pm";
+      if (hour === 12) hour = pm ? 12 : 0;
+      else if (pm) hour += 12;
+    }
+    return civilMillis(Number(ampm[3]), Number(ampm[1]), Number(ampm[2]), hour, minute, second);
+  }
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(trimmed);
+  if (!iso) {
     const parsed = Date.parse(trimmed);
     return Number.isFinite(parsed) ? parsed : null;
   }
-  const utcGuess = Date.UTC(
-    Number(match[1]),
-    Number(match[2]) - 1,
-    Number(match[3]),
-    Number(match[4]),
-    Number(match[5]),
-    Number(match[6] ?? 0),
+  return civilMillis(
+    Number(iso[1]),
+    Number(iso[2]),
+    Number(iso[3]),
+    iso[4] == null ? 0 : Number(iso[4]),
+    iso[5] == null ? 0 : Number(iso[5]),
+    iso[6] == null ? 0 : Number(iso[6]),
   );
+}
+
+function civilMillis(year: number, month: number, day: number, hour: number, minute: number, second: number): number | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (!Number.isFinite(utcGuess)) return null;
   const corrected = utcGuess - timeZoneOffsetMinutes("America/New_York", utcGuess) * 60_000;
   return utcGuess - timeZoneOffsetMinutes("America/New_York", corrected) * 60_000;
+}
+
+/**
+ * Events already on screen while a refresh is still running.
+ * PennDOT alerts and winter conditions need a time inside the last day.
+ * A closure stays, because the last response still reported that road closed.
+ * Other feeds are unchanged.
+ */
+export function activeTrafficEvents(events: TrafficEvent[], now = Date.now()): TrafficEvent[] {
+  return events.filter((event) => {
+    if (!event.id.startsWith("penndot")) return true;
+    if (event.kind === "closure") return true;
+    const when = event.updatedAt ? parsePenndotTime(event.updatedAt) : null;
+    if (when == null) return false;
+    const delta = when - now;
+    if (delta > 0) return delta <= PENNDOT_EVENT_MS;
+    return -delta <= PENNDOT_EVENT_MS;
+  });
 }
 
 function timeZoneOffsetMinutes(timeZone: string, utcMs: number): number {
@@ -846,8 +981,7 @@ function timeZoneOffsetMinutes(timeZone: string, utcMs: number): number {
 function penndotEvent(row: Record<string, unknown>, lat: number, lon: number): TrafficEvent | null {
   const lane = (text(pd(row, "LaneStatus")) ?? "").toLowerCase();
   const kindName = (text(pd(row, "EventType")) ?? "").toLowerCase();
-  if (penndotCleared(row, lane, kindName)) return null;
-  if (!penndotActiveClosure(lane, kindName) && !penndotCurrent(row)) return null;
+  if (!penndotListed(row, lane, kindName)) return null;
   const from = latLonPair(pd(row, "FromLocLatLong"));
   const to = latLonPair(pd(row, "ToLocLatLong"));
   const point = inCircle(lat, lon, [latLonPair(pd(row, "IncidentLocLatLong")), from, to, midpoint(from, to)]);
@@ -923,6 +1057,7 @@ function winterEvent(
   const point = inCircle(lat, lon, [midpoint(from, to), from, to]);
   if (!point) return null;
   if (rank === "routine") return "routine";
+  if (!penndotCurrent(row)) return null;
   return makeEvent({
     id: `penndot-winter:${text(pd(row, "RoadSectionID")) ?? `${point.lat},${point.lon}`}`,
     title: `${condition} · ${text(pd(row, "Facility")) ?? "road"}`,
@@ -1701,17 +1836,42 @@ function storePenndotEvents(
   return true;
 }
 
+const PENNDOT_EVENT_CACHE_MS = 20_000;
+let penndotEventCache: { at: number; key: string; bodies: Pick<TrafficBodies, "penndotEvents" | "penndotPlanned" | "penndotWinter"> } | null = null;
+
+/** Tests start from an empty cache so one mock does not answer the next. */
+export function clearPenndotEventCache(): void {
+  penndotEventCache = null;
+}
+
+function penndotAuthKey(headers?: Record<string, string>): string {
+  const auth = headers?.authorization ?? "";
+  let hash = 2166136261;
+  for (let i = 0; i < auth.length; i += 1) {
+    hash ^= auth.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return String(hash >>> 0);
+}
+
 async function loadPenndotEventBodies(
   get: (url: string, init?: RequestInit) => Promise<Response>,
   headers?: Record<string, string>,
 ): Promise<Pick<TrafficBodies, "penndotEvents" | "penndotPlanned" | "penndotWinter">> {
+  const key = penndotAuthKey(headers);
+  if (penndotEventCache && penndotEventCache.key === key && Date.now() - penndotEventCache.at < PENNDOT_EVENT_CACHE_MS) {
+    return penndotEventCache.bodies;
+  }
   const init = headers ? { headers } : undefined;
   const [penndotEvents, penndotPlanned, penndotWinter] = await Promise.all([
     readJson(get, "/proxy/penndot/liveEvents", init),
     readJson(get, "/proxy/penndot/plannedEvents", init),
     readJson(get, "/proxy/penndot/winterConditions", init),
   ]);
-  return { penndotEvents, penndotPlanned, penndotWinter };
+  const bodies = { penndotEvents, penndotPlanned, penndotWinter };
+  const failed = [penndotEvents, penndotPlanned, penndotWinter].every((body) => body.json === undefined && body.text === undefined);
+  if (!failed) penndotEventCache = { at: Date.now(), key, bodies };
+  return bodies;
 }
 
 function penndotAuthMissing(

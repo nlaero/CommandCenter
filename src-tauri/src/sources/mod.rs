@@ -215,7 +215,8 @@ pub fn fetch_source(
         }
         "traffic.roads" => {
             let secrets = resolve_secrets(&source.secrets)?;
-            let result = traffic::fetch(source, &secrets)?;
+            let include_cameras = overrides.get("trafficPart").and_then(|value| value.as_str()) != Some("events");
+            let result = traffic::fetch(source, &secrets, include_cameras)?;
             Ok(SourcePayload {
                 source_id: source_id.to_string(),
                 type_id: source.type_id.clone(),

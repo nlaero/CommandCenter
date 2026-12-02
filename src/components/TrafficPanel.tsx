@@ -1,9 +1,10 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useAlerts } from "../lib/alerts";
 import { trafficEventsToBoardAlerts } from "../lib/boardAlerts";
 import { fetchSourcePayload } from "../lib/api";
 import { readCoords } from "../lib/location";
 import {
+  activeTrafficEvents,
   arrivingCameraAlert,
   project,
   TRAFFIC_STILL_REFRESH_MS,
@@ -72,6 +73,27 @@ function formatWhen(value?: string): string {
   });
 }
 
+function stripInactiveTraffic(payload: SourcePayload | null): SourcePayload | null {
+  if (!payload?.traffic) return payload;
+  const events = activeTrafficEvents(payload.traffic.events);
+  if (events.length === payload.traffic.events.length) return payload;
+  return { ...payload, traffic: { ...payload.traffic, events } };
+}
+
+function mergeTrafficPayload(prev: SourcePayload | null, next: SourcePayload, preserveCameras: boolean): SourcePayload {
+  if (!next.traffic) return next;
+  const events = activeTrafficEvents(next.traffic.events);
+  let traffic = { ...next.traffic, events };
+  if (preserveCameras && traffic.cameras.length === 0 && prev?.traffic && prev.traffic.cameras.length > 0) {
+    traffic = {
+      ...traffic,
+      cameras: prev.traffic.cameras,
+      camerasOmitted: prev.traffic.camerasOmitted,
+    };
+  }
+  return { ...next, traffic };
+}
+
 function severityClass(severity: TrafficEvent["severity"]): string {
   if (severity === "alert") return "sev-alert";
   if (severity === "warn") return "sev-warn";
@@ -105,6 +127,8 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
   const [pictureStamp, setPictureStamp] = useState(() => Date.now());
   const alertWatch = useRef<CameraAlertWatch>({ primed: false, seen: new Set() });
   const listRef = useRef<HTMLDivElement>(null);
+  const loadGen = useRef(0);
+  const [asOf, setAsOf] = useState(() => Date.now());
   const { publishSourceAlerts, clearSourceAlerts } = useAlerts();
   const place = readCoords(source.params);
   const radiusMi = trafficRadius(source.params.radiusMi);
@@ -112,7 +136,7 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
   const [flow, setFlow] = useState<FlowView>({ place: "", status: "live", segments: [] });
 
   const traffic = payload?.traffic;
-  const events = traffic?.events ?? [];
+  const events = useMemo(() => activeTrafficEvents(traffic?.events ?? [], asOf), [traffic, asOf]);
   const cameras = traffic?.cameras ?? [];
   const selected = events.find((event) => event.id === selectedId) ?? null;
   const openCamera = cameras.find((item) => item.id === openCameraId) ?? null;
@@ -146,29 +170,47 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
   }, [selectedId, listMode]);
 
   useEffect(() => {
+    const timer = window.setInterval(() => setAsOf(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!payload?.traffic) return;
+    publishSourceAlerts(
+      sourceId,
+      trafficEventsToBoardAlerts({
+        sourceId,
+        sourceType: source.type,
+        sourceLabel: payload.traffic.label || (source.type === "traffic.penndot" ? "PennDOT events" : "Traffic"),
+        events,
+      }),
+    );
+    // The filtered event list is the alerts source. A slow refresh must not keep the previous set.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceId, source.type, payload, events]);
+
+  useEffect(() => {
     let cancelled = false;
 
     async function load(isPoll: boolean) {
+      const gen = ++loadGen.current;
       try {
         if (!isPoll) setLoading(true);
-        const next = await fetchSourcePayload(sourceId, source);
-        if (cancelled) return;
-        setPayload(next);
+        setAsOf(Date.now());
+        setPayload((prev) => stripInactiveTraffic(prev));
+        const eventsFirst = await fetchSourcePayload(sourceId, source, { trafficPart: "events" });
+        if (cancelled || gen !== loadGen.current) return;
+        setPayload((prev) => mergeTrafficPayload(prev, eventsFirst, true));
         setError(null);
-        publishSourceAlerts(
-          sourceId,
-          trafficEventsToBoardAlerts({
-            sourceId,
-            sourceType: source.type,
-            sourceLabel:
-              next.traffic?.label || (source.type === "traffic.penndot" ? "PennDOT events" : "Traffic"),
-            events: next.traffic?.events ?? [],
-          }),
-        );
+        if (source.type === "traffic.penndot") return;
+        const full = await fetchSourcePayload(sourceId, source, { trafficPart: "all" });
+        if (cancelled || gen !== loadGen.current) return;
+        setPayload((prev) => mergeTrafficPayload(prev, full, false));
+        setError(null);
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled && gen === loadGen.current) setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && gen === loadGen.current) setLoading(false);
       }
     }
 
