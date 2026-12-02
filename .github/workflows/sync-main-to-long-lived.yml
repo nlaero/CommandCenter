@@ -1,0 +1,78 @@
+# On each push to main, merge that commit into the long-lived branches and push them.
+# pi-web is the Pi-hosted browser app. multi-user is the server version.
+# The merge direction is main into those branches. This job never updates main.
+# A conflict fails the job. The push is a normal push, with no --force.
+# This job does not build or publish the Windows installer and does not deploy.
+
+name: Sync main to long-lived branches
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-main-to-long-lived-branches
+  cancel-in-progress: false
+
+jobs:
+  merge-forward:
+    name: Merge main into pi-web and multi-user
+    if: github.event.deleted != true && github.sha != '0000000000000000000000000000000000000000'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the main push
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      - name: Merge this push into pi-web and multi-user
+        env:
+          COMMIT: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${COMMIT}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::COMMIT must be the full SHA of the main push."
+            exit 1
+          fi
+
+          sync_one() {
+            local branch="$1"
+            case "${branch}" in
+              pi-web|multi-user) ;;
+              *)
+                echo "::error::Refusing to update ${branch}."
+                return 1
+                ;;
+            esac
+
+            echo "Fetching ${branch}"
+            git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 1
+            git checkout -f --detach "origin/${branch}" || return 1
+
+            echo "Merging ${COMMIT} into ${branch}"
+            if ! git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" merge --no-edit -m "Merge main (${COMMIT}) into ${branch}." "${COMMIT}"; then
+              echo "::error::Merge of ${COMMIT} into ${branch} conflicted or failed. Not pushing."
+              git merge --abort || true
+              git reset --hard "origin/${branch}" || true
+              return 1
+            fi
+
+            echo "Pushing ${branch}"
+            git push origin "HEAD:refs/heads/${branch}" || return 1
+            return 0
+          }
+
+          failed=0
+          for branch in pi-web multi-user; do
+            sync_one "${branch}" || failed=1
+          done
+          exit "${failed}"
