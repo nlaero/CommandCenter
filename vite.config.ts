@@ -59,11 +59,15 @@ function browserProxy(): Plugin {
         }
         if (url.startsWith("/api/traffic-flow")) {
           const parsed = new URL(url, "http://127.0.0.1");
+          const tomtomKey = (process.env.CC_TOMTOM_KEY || "").trim();
           const flow = await loadTrafficFlow({
             lat: parsed.searchParams.get("lat"),
             lon: parsed.searchParams.get("lon"),
             radiusMi: parsed.searchParams.get("radiusMi"),
             dataDir: path.join(os.tmpdir(), "command-center-tomtom-flow"),
+            // Browser dev keeps the board in localStorage. With a key set, allow no
+            // places here so this process cannot spend it for arbitrary coordinates.
+            ...(tomtomKey ? { allowedPlaces: [] } : {}),
           });
           res.statusCode = flow.statusCode;
           res.setHeader("content-type", "application/json");

@@ -20,6 +20,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { penndotAccountConfigured, penndotEventUrl } from "./penndot-proxy.mjs";
+import { savedFlowPlaceKeys } from "./tomtom-flow.mjs";
 import { loadTrafficFlow } from "./tomtom-flow-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -338,6 +339,18 @@ async function proxyMedia(req, res, url) {
   res.end(Buffer.concat(chunks));
 }
 
+/** Traffic places on the saved board. Unreadable board allows nothing, so a bad file cannot spend the key. */
+async function boardFlowPlaces() {
+  try {
+    const raw = await fsp.readFile(BOARD_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    const state = parsed?.state && typeof parsed.state === "object" ? parsed.state : parsed;
+    return savedFlowPlaceKeys(state);
+  } catch {
+    return [];
+  }
+}
+
 async function ensureDataDir() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
   if (!fs.existsSync(BOARD_FILE)) {
@@ -451,6 +464,7 @@ async function handler(req, res) {
         lon: parsed.searchParams.get("lon"),
         radiusMi: parsed.searchParams.get("radiusMi"),
         dataDir: DATA_DIR,
+        allowedPlaces: await boardFlowPlaces(),
       });
       json(res, flow.statusCode, flow.body);
       return;

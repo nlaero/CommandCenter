@@ -9,6 +9,7 @@ import {
   FLOW_KEY_REFUSED,
   FLOW_LIMIT_REACHED,
   FLOW_NEEDS_KEY,
+  FLOW_NOT_ON_BOARD,
   FLOW_REUSE_MS,
   FLOW_UNAVAILABLE,
   clampRadius,
@@ -82,6 +83,16 @@ function tileBody(status, detail, tiles) {
   return body;
 }
 
+function prunePlaces(ledger, allowed) {
+  let changed = false;
+  for (const key of Object.keys(ledger.places ?? {})) {
+    if (allowed.has(key)) continue;
+    delete ledger.places[key];
+    changed = true;
+  }
+  return changed;
+}
+
 function chooseTile(wanted, stored) {
   const missing = wanted.find((tile) => !stored[flowTileId(tile)]?.tile);
   if (missing) return missing;
@@ -99,28 +110,48 @@ async function loadTrafficFlowExclusive(input) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
     return { statusCode: 400, body: { status: "error", detail: "Confirm a location before traffic flow can load." } };
   }
+  const allowed = Array.isArray(input.allowedPlaces) ? new Set(input.allowedPlaces.map((item) => String(item))) : null;
+  const placeKey = flowPlaceKey(lat, lon, radiusMi);
+  const file = path.join(input.dataDir, LEDGER);
+  if (allowed && !allowed.has(placeKey)) {
+    const loaded = await readLedger(file);
+    if (loaded.ok && prunePlaces(loaded.ledger, allowed)) {
+      try {
+        await writeLedger(file, loaded.ledger);
+      } catch {
+        /* A failed prune must not turn into a TomTom call. */
+      }
+    }
+    return { statusCode: 200, body: { status: "error", detail: FLOW_NOT_ON_BOARD } };
+  }
   if (!key) {
     return { statusCode: 200, body: publicBody({ status: "needs-key", detail: FLOW_NEEDS_KEY }, "") };
   }
 
-  const file = path.join(input.dataDir, LEDGER);
   const loaded = await readLedger(file);
   if (!loaded.ok) {
     return { statusCode: 200, body: { status: "error", detail: FLOW_UNAVAILABLE } };
   }
   const ledger = loaded.ledger;
+  const pruned = allowed ? prunePlaces(ledger, allowed) : false;
   const now = typeof input.now === "function" ? input.now() : Date.now();
   const budget = flowBudget(ledger.requests, now);
   ledger.requests = budget.kept;
-  const placeKey = flowPlaceKey(lat, lon, radiusMi);
   const wanted = flowTilesFor(lat, lon, radiusMi);
   const place = placeRecord(ledger, placeKey);
   const held = responseTiles(wanted, place.tiles);
 
-  if (!budget.allowed) {
-    return { statusCode: 200, body: publicBody(tileBody("limit", FLOW_LIMIT_REACHED, held), key) };
-  }
-  if (held.length > 0 && place.lastCallAt && now - place.lastCallAt < FLOW_REUSE_MS) {
+  if (!budget.allowed || (held.length > 0 && place.lastCallAt && now - place.lastCallAt < FLOW_REUSE_MS)) {
+    if (pruned) {
+      try {
+        await writeLedger(file, ledger);
+      } catch {
+        /* The cap and the cache still hold. The next refresh retries the prune. */
+      }
+    }
+    if (!budget.allowed) {
+      return { statusCode: 200, body: publicBody(tileBody("limit", FLOW_LIMIT_REACHED, held), key) };
+    }
     return { statusCode: 200, body: publicBody(tileBody("live", undefined, held), key) };
   }
 

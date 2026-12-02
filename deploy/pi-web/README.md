@@ -74,6 +74,8 @@ sudo chmod 600 /etc/command-center-web.env
 # Leave the value unset in git:
 #   CC_TOMTOM_KEY
 # The server reads it for /api/traffic-flow. The browser never sends a key.
+# A request is sent only when that lat/lon and distance match a traffic panel
+# already saved on the board. Any other place is refused and is not counted.
 # Do not set Environment=CC_TOMTOM_KEY in the systemd unit.
 
 # place dist/, server.mjs, penndot-proxy.mjs, tomtom-flow.mjs, and tomtom-flow-server.mjs under /opt/command-center-web/

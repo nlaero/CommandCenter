@@ -23,6 +23,9 @@ export const FLOW_NEEDS_KEY = "TomTom traffic flow needs an API key.";
 export const FLOW_LIMIT_REACHED = "The daily free limit was reached.";
 export const FLOW_UNAVAILABLE = "Traffic flow did not respond.";
 export const FLOW_KEY_REFUSED = "TomTom refused the traffic flow key.";
+export const FLOW_NOT_ON_BOARD = "Traffic flow is only available for a place saved on this board.";
+
+const FLOW_SOURCE_TYPES = new Set(["traffic.roads", "traffic.penndot"]);
 
 /** Relative speed, the way a traffic map colors a road against free-flow. */
 export const FLOW_COLORS = {
@@ -155,6 +158,58 @@ export function flowTileId(tile) {
 export function flowPlaceKey(lat, lon, radiusMi) {
   const radius = clampRadius(radiusMi);
   return `${Number(lat).toFixed(3)},${Number(lon).toFixed(3)},${radius}`;
+}
+
+function finiteCoord(value) {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Same coordinate read as the traffic panel: saved lat/lon, then a confirmed place. */
+function savedCoords(params) {
+  if (!params || typeof params !== "object") return null;
+  let lat = finiteCoord(params.lat);
+  let lon = finiteCoord(params.lon);
+  if (lat == null || lon == null || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    const location = params.location;
+    if (!location || typeof location !== "object" || location.confirmed !== true) return null;
+    lat = finiteCoord(location.lat);
+    lon = finiteCoord(location.lon);
+  }
+  if (lat == null || lon == null || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return { lat, lon };
+}
+
+/**
+ * Place keys for traffic panels saved on the board. A source that is not on a
+ * panel cannot spend the TomTom key.
+ */
+export function savedFlowPlaceKeys(state) {
+  const sources = state?.sources && typeof state.sources === "object" ? state.sources : {};
+  const boards = Array.isArray(state?.boards) ? state.boards : [];
+  const used = new Set();
+  for (const board of boards) {
+    const panels = Array.isArray(board?.panels) ? board.panels : [];
+    for (const panel of panels) {
+      if (typeof panel?.source === "string") used.add(panel.source);
+      const ids = panel?.rotation?.sourceIds;
+      if (!Array.isArray(ids)) continue;
+      for (const id of ids) {
+        if (typeof id === "string") used.add(id);
+      }
+    }
+  }
+  const keys = [];
+  for (const id of used) {
+    const source = sources[id];
+    if (!source || typeof source !== "object") continue;
+    if (source.draft === true || source.enabled === false) continue;
+    if (!FLOW_SOURCE_TYPES.has(source.type)) continue;
+    const coords = savedCoords(source.params);
+    if (!coords) continue;
+    keys.push(flowPlaceKey(coords.lat, coords.lon, source.params?.radiusMi));
+  }
+  return keys;
 }
 
 /**

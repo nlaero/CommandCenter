@@ -7,13 +7,16 @@ import {
   FLOW_LIMIT,
   FLOW_LIMIT_REACHED,
   FLOW_NEEDS_KEY,
+  FLOW_NOT_ON_BOARD,
   FLOW_WINDOW_MS,
   decodeFlowTile,
   flowBudget,
+  flowPlaceKey,
   flowRequestUrl,
   flowSpeedColor,
   flowTileId,
   flowTilesFor,
+  savedFlowPlaceKeys,
   segmentsInRadius,
   tilesCovering,
 } from "./tomtom-flow.mjs";
@@ -333,3 +336,123 @@ const bad = await loadTrafficFlow({
 });
 assert.equal(bad.statusCode, 400);
 assert.equal(calls, 3);
+
+const savedKeys = savedFlowPlaceKeys({
+  boards: [
+    {
+      panels: [
+        { source: "roads" },
+        { source: "events", rotation: { sourceIds: ["events", "disabled"] } },
+        { source: "cameras" },
+      ],
+    },
+  ],
+  sources: {
+    roads: {
+      type: "traffic.roads",
+      enabled: true,
+      draft: false,
+      params: { lat: penn.lat, lon: penn.lon, radiusMi: 80, location: { confirmed: true, lat: penn.lat, lon: penn.lon } },
+    },
+    events: {
+      type: "traffic.penndot",
+      enabled: true,
+      draft: false,
+      params: { location: { confirmed: true, lat: 41.2, lon: -80.1 }, radiusMi: "40" },
+    },
+    unused: {
+      type: "traffic.roads",
+      enabled: true,
+      draft: false,
+      params: { lat: 10, lon: 10, radiusMi: 80 },
+    },
+    cameras: {
+      type: "camera.penndot",
+      enabled: true,
+      draft: false,
+      params: { lat: penn.lat, lon: penn.lon, radiusMi: 80 },
+    },
+    disabled: {
+      type: "traffic.roads",
+      enabled: false,
+      draft: false,
+      params: { lat: 12, lon: 12, radiusMi: 80 },
+    },
+    drafty: {
+      type: "traffic.roads",
+      enabled: true,
+      draft: true,
+      params: { lat: penn.lat, lon: penn.lon, radiusMi: 80 },
+    },
+  },
+});
+assert.deepEqual(savedKeys.sort(), [flowPlaceKey(penn.lat, penn.lon, 80), flowPlaceKey(41.2, -80.1, 40)].sort());
+
+const boundDir = await fsp.mkdtemp(path.join(os.tmpdir(), "cc-tomtom-bound-"));
+const pennKey = flowPlaceKey(penn.lat, penn.lon, 80);
+await fsp.writeFile(
+  ledgerPath(boundDir),
+  JSON.stringify({
+    requests: [Date.parse("2026-06-02T15:00:00Z")],
+    places: {
+      [pennKey]: { lastCallAt: 0, tiles: {} },
+      "10.000,10.000,80": {
+        lastCallAt: 1,
+        tiles: { "7/1/1": { tile: "abc", fetchedAt: "2026-06-02T15:00:00.000Z", at: 1 } },
+      },
+    },
+  }),
+);
+let boundCalls = 0;
+const refusedPlace = await loadTrafficFlow({
+  lat: 10,
+  lon: 10,
+  radiusMi: 80,
+  dataDir: boundDir,
+  env: { CC_TOMTOM_KEY: apiKey },
+  allowedPlaces: [pennKey],
+  fetchImpl: async () => {
+    boundCalls += 1;
+    return new Response(sampleTile(), { status: 200 });
+  },
+});
+assert.equal(refusedPlace.body.status, "error");
+assert.equal(refusedPlace.body.detail, FLOW_NOT_ON_BOARD);
+assert.equal(refusedPlace.body.tiles, undefined);
+assert.equal(boundCalls, 0);
+const afterRefusalPlaces = JSON.parse(await fsp.readFile(ledgerPath(boundDir), "utf8"));
+assert.deepEqual(Object.keys(afterRefusalPlaces.places), [pennKey]);
+assert.equal(afterRefusalPlaces.requests.length, 1);
+
+const allowedCall = await loadTrafficFlow({
+  lat: penn.lat + 0.0004,
+  lon: penn.lon,
+  radiusMi: 80,
+  dataDir: boundDir,
+  env: { CC_TOMTOM_KEY: apiKey },
+  allowedPlaces: [pennKey],
+  now: () => Date.parse("2026-06-02T16:00:00Z"),
+  fetchImpl: async () => {
+    boundCalls += 1;
+    return new Response(sampleTile(), { status: 200 });
+  },
+});
+assert.equal(allowedCall.body.status, "live");
+assert.equal(boundCalls, 1);
+assert.equal(JSON.parse(await fsp.readFile(ledgerPath(boundDir), "utf8")).requests.length, 2);
+
+const savedWithoutKey = await loadTrafficFlow({
+  lat: penn.lat,
+  lon: penn.lon,
+  radiusMi: 80,
+  dataDir: boundDir,
+  env: { CC_TOMTOM_KEY: "" },
+  allowedPlaces: [pennKey],
+  fetchImpl: async () => {
+    boundCalls += 1;
+    return new Response(sampleTile(), { status: 200 });
+  },
+});
+assert.equal(savedWithoutKey.body.status, "needs-key");
+assert.equal(savedWithoutKey.body.detail, FLOW_NEEDS_KEY);
+assert.equal(boundCalls, 1);

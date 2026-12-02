@@ -4,6 +4,7 @@ declare module "*tomtom-flow-server.mjs" {
     lon?: unknown;
     radiusMi?: unknown;
     dataDir: string;
+    allowedPlaces?: string[];
   }): Promise<{
     statusCode: number;
     body: {
