@@ -12,10 +12,13 @@ import {
   decodeFlowTile,
   flowBudget,
   flowPlaceKey,
+  FLOW_LOCAL_ZOOM,
+  FLOW_ROAD_TYPES,
   flowRequestUrl,
   flowSpeedColor,
   flowTileId,
   flowTilesFor,
+  localFlowTiles,
   savedFlowPlaceKeys,
   segmentsInRadius,
   tilesCovering,
@@ -26,21 +29,32 @@ assert.equal(FLOW_LIMIT, 2400);
 
 const penn = { lat: 40.475, lon: -79.835 };
 const region = flowTilesFor(penn.lat, penn.lon, 80);
+const regionWide = region.filter((tile) => tile.z === region[0].z);
+const regionLocal = region.filter((tile) => tile.z === FLOW_LOCAL_ZOOM);
+assert.deepEqual(regionWide, tilesCovering(penn.lat, penn.lon, 80, regionWide[0].z));
+assert.ok(regionWide.length >= 1 && regionWide.length <= 4);
+assert.ok(regionLocal.length >= 1 && regionLocal.length <= 4);
+assert.ok(regionLocal[0].z > regionWide[0].z);
+assert.deepEqual(regionLocal, localFlowTiles(penn.lat, penn.lon));
+assert.ok(region.every((tile) => tile.z >= 5));
 const local = flowTilesFor(penn.lat, penn.lon, 5);
-assert.deepEqual(region, tilesCovering(penn.lat, penn.lon, 80, region[0].z));
-assert.ok(region.length >= 1 && region.length <= 4);
-assert.ok(local.length >= 1 && local.length <= 4);
+const localWide = local.filter((tile) => tile.z === local[0].z);
+assert.ok(localWide.length >= 1 && localWide.length <= 4);
 assert.ok(local[0].z > region[0].z);
-assert.ok(region.every((tile) => tile.z === region[0].z && tile.z >= 5));
+assert.ok(local.some((tile) => tile.z === FLOW_LOCAL_ZOOM));
 const wide = flowTilesFor(penn.lat, penn.lon, 200);
-assert.ok(wide.length >= 1 && wide.length <= 4);
+const wideCover = wide.filter((tile) => tile.z === wide[0].z);
+assert.ok(wideCover.length >= 1 && wideCover.length <= 4);
 assert.ok(wide.every((tile) => tile.z >= 5));
+assert.ok(wide.some((tile) => tile.z === FLOW_LOCAL_ZOOM));
 
 const url = flowRequestUrl(region[0], "unit-test-key");
 assert.match(url, new RegExp(`/traffic/map/4/tile/flow/relative/${region[0].z}/${region[0].x}/${region[0].y}\\.pbf`));
 assert.equal((url.match(/\/tile\/flow\//g) ?? []).length, 1);
-assert.equal(new URL(url).searchParams.get("key"), "unit-test-key");
-assert.equal([...new URL(url).searchParams.keys()].join(","), "key");
+assert.equal(new URL(url.split("&roadTypes=")[0]).searchParams.get("key"), "unit-test-key");
+assert.ok(url.endsWith(`&roadTypes=${FLOW_ROAD_TYPES}`));
+assert.ok(FLOW_ROAD_TYPES.includes("6"));
+assert.ok(FLOW_ROAD_TYPES.includes("7"));
 
 assert.equal(flowSpeedColor(0.9, false), FLOW_COLORS.free);
 assert.equal(flowSpeedColor(1, false), FLOW_COLORS.free);

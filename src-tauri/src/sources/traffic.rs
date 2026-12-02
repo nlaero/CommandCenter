@@ -3,6 +3,7 @@
 //! Classification stays aligned with `src/lib/traffic.ts`.
 
 use crate::config::SourceConfig;
+use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
@@ -677,11 +678,15 @@ fn parse_penndot(body: Option<&Value>, lat: f64, lon: f64) -> Parsed {
     Parsed { events, routine_omitted, unreadable: false }
 }
 
+const PENNDOT_EVENT_MS: i64 = 24 * 60 * 60 * 1000;
+
 fn penndot_event(row: &Value, lat: f64, lon: f64) -> Option<TrafficEvent> {
-    let reopened = pd_field(row, "ActualDateTimeOpened");
     let lane = pd_field(row, "LaneStatus").unwrap_or_default().to_ascii_lowercase();
     let kind_name = pd_field(row, "EventType").unwrap_or_default().to_ascii_lowercase();
-    if reopened.is_some() || lane == "open" || kind_name == "incident cleared" {
+    if penndot_cleared(row, &lane, &kind_name) {
+        return None;
+    }
+    if !penndot_active_closure(&lane, &kind_name) && !penndot_current(row) {
         return None;
     }
     let from = lat_lon_pair(pd_raw(row, "FromLocLatLong"));
@@ -1479,6 +1484,81 @@ fn lat_lon_fields(row: &Value) -> Option<(f64, f64)> {
     if in_world(lat, lon) { Some((lat, lon)) } else { None }
 }
 
+/// Live and planned rows older than a day leave the list.
+/// An active closure stays until the feed stops reporting it.
+/// A row with no usable time stays, rather than being hidden.
+fn penndot_current(row: &Value) -> bool {
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut newest: Option<i64> = None;
+    for name in ["LastUpdate", "DateTimeVerified", "CreateTime"] {
+        let Some(raw) = pd_field(row, name) else { continue };
+        let Some(ms) = parse_penndot_time(&raw) else { continue };
+        newest = Some(newest.map(|kept| kept.max(ms)).unwrap_or(ms));
+    }
+    match newest {
+        None => true,
+        Some(ms) if ms > now => true,
+        Some(ms) => now - ms <= PENNDOT_EVENT_MS,
+    }
+}
+
+fn penndot_active_closure(lane: &str, kind_name: &str) -> bool {
+    matches!(lane, "closed" | "ramp closure" | "no entry access") || kind_name == "bridge outage"
+}
+
+/// The feed marks a cleared alert or incident. A closed road is not this.
+fn penndot_cleared(row: &Value, lane: &str, kind_name: &str) -> bool {
+    if pd_field(row, "ActualDateTimeOpened").is_some() || lane == "open" || kind_name == "incident cleared" {
+        return true;
+    }
+    let status = ["EventStatus", "Status", "EventState"]
+        .into_iter()
+        .filter_map(|name| pd_field(row, name))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    status.contains("cleared")
+        || status.contains("cancel")
+        || status.contains("expired")
+        || status.contains("resolved")
+        || status.contains("inactive")
+}
+
+fn eastern_is_dst(year: i32, month: u32, day: u32) -> bool {
+    if !(3..=11).contains(&month) {
+        return false;
+    }
+    if (4..11).contains(&month) {
+        return true;
+    }
+    let sunday = nth_sunday(year, month, if month == 3 { 2 } else { 1 });
+    if month == 3 { day >= sunday } else { day < sunday }
+}
+
+fn nth_sunday(year: i32, month: u32, n: u32) -> u32 {
+    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).expect("calendar date");
+    let weekday = first.weekday().num_days_from_sunday();
+    let first_sunday = if weekday == 0 { 1 } else { 8 - weekday };
+    first_sunday + (n - 1) * 7
+}
+
+fn parse_penndot_time(value: &str) -> Option<i64> {
+    let text = value.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(when) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Some(when.timestamp_millis());
+    }
+    let normalized = text.replace('T', " ");
+    let naive = chrono::NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    let date = naive.date();
+    let offset_hours = if eastern_is_dst(date.year(), date.month(), date.day()) { 4 } else { 5 };
+    Some((naive.and_utc() + chrono::Duration::hours(offset_hours)).timestamp_millis())
+}
+
 fn pd_field(row: &Value, name: &str) -> Option<String> {
     pd_raw(row, name).and_then(text_of)
 }
@@ -2004,16 +2084,26 @@ fn in_world(lat: f64, lon: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Datelike;
     use serde_json::json;
 
     fn event_by<'a>(events: &'a [TrafficEvent], id: &str) -> Option<&'a TrafficEvent> {
         events.iter().find(|event| event.id == id)
     }
 
+    fn recent_penndot_stamp() -> String {
+        let utc = chrono::Utc::now() - chrono::Duration::hours(1);
+        let guess = if eastern_is_dst(utc.year(), utc.month(), utc.day()) { 4 } else { 5 };
+        let eastern = utc - chrono::Duration::hours(guess);
+        let date = eastern.date_naive();
+        let offset = if eastern_is_dst(date.year(), date.month(), date.day()) { 4 } else { 5 };
+        (utc - chrono::Duration::hours(offset)).format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+
     #[test]
     fn penn_hills_uses_pennsylvania_and_ohio_and_keeps_travel_impacts() {
         let events = json!({"Values": [
-            {"EventID": 581, "EventType": "roadwork", "Facility": "HITE RD", "Direction": "eastbound", "FromLocLatLong": "40.566278,-79.795637", "ToLocLatLong": "40.570501,-79.790632", "LaneStatus": "lane restriction", "Description": "Roadwork on HITE RD eastbound. There is a lane restriction.", "LastUpdate": "2019-08-27 14:31:55", "ActualDateTimeOpened": ""},
+            {"EventID": 581, "EventType": "roadwork", "Facility": "HITE RD", "Direction": "eastbound", "FromLocLatLong": "40.566278,-79.795637", "ToLocLatLong": "40.570501,-79.790632", "LaneStatus": "lane restriction", "Description": "Roadwork on HITE RD eastbound. There is a lane restriction.", "LastUpdate": recent_penndot_stamp(), "ActualDateTimeOpened": ""},
             {"EventID": 9, "EventType": "crash", "Facility": "I-76", "FromLocLatLong": "41.900000,-77.000000", "LaneStatus": "closed", "Description": "Too far"},
             {"EventID": 10, "EventType": "crash", "Facility": "US 22", "FromLocLatLong": "40.450000,-79.800000", "LaneStatus": "open", "ActualDateTimeOpened": "2019-08-27 15:00:00", "Description": "Reopened"},
             {"EventID": 11, "EventType": "disabled vehicle", "Facility": "PA 8", "FromLocLatLong": "40.480000,-79.840000", "LaneStatus": "shoulder closed", "Description": "Disabled vehicle on the shoulder."}
@@ -2320,7 +2410,7 @@ mod tests {
     #[test]
     fn live_penndot_camel_case_includes_closures_and_drops_duplicates() {
         let live = json!({"values": [
-            {"eventID": 581, "eventType": "roadwork", "facility": "HITE RD", "direction": "eastbound", "fromLocLatLong": "40.566278,-79.795637", "toLocLatLong": "40.570501,-79.790632", "laneStatus": "Lane Restriction", "description": "Roadwork on HITE RD eastbound.", "lastUpdate": "2019-08-27 14:31:55", "actualDateTimeOpened": ""},
+            {"eventID": 581, "eventType": "roadwork", "facility": "HITE RD", "direction": "eastbound", "fromLocLatLong": "40.566278,-79.795637", "toLocLatLong": "40.570501,-79.790632", "laneStatus": "Lane Restriction", "description": "Roadwork on HITE RD eastbound.", "lastUpdate": recent_penndot_stamp(), "actualDateTimeOpened": ""},
             {"eventID": 12, "eventType": "special event", "facility": "PA 28", "fromLocLatLong": "40.50,-79.90", "laneStatus": "Closed", "description": "Closed for an event."},
             {"eventID": 13, "eventType": "other incident", "facility": "I-79", "fromLocLatLong": "40.48,-79.84", "laneStatus": "hauler restriction", "description": "Hauler restriction on I-79."},
             {"eventID": 14, "eventType": "incident cleared", "facility": "US 22", "fromLocLatLong": "40.45,-79.80", "laneStatus": "open", "description": "Cleared"}
@@ -2367,5 +2457,75 @@ mod tests {
         assert_eq!(event_by(events, "penndot-winter:5").unwrap().severity, "alert");
         assert!(collected.traffic.cameras.is_empty());
         assert_eq!(collected.traffic.routine_omitted, 1);
+    }
+
+    #[test]
+    fn penndot_keeps_old_closures_and_drops_cleared_or_stale_alerts() {
+        let recent = recent_penndot_stamp();
+        let live = json!({"Values": [
+            {"EventID": 16, "EventType": "roadwork", "Facility": "PA 380", "FromLocLatLong": "40.480000,-79.840000", "LaneStatus": "lane restriction", "Description": "Old roadwork", "LastUpdate": "2019-08-27 14:31:55"},
+            {"EventID": 17, "EventType": "crash", "Facility": "I-376", "FromLocLatLong": "40.470000,-79.830000", "LaneStatus": "closed", "Description": "Still closed", "LastUpdate": "2019-08-27 14:31:55"},
+            {"EventID": 18, "EventType": "crash", "Facility": "US 22", "FromLocLatLong": "40.460000,-79.820000", "LaneStatus": "lane restriction", "Description": "Cleared crash", "LastUpdate": recent, "EventStatus": "Cleared"},
+            {"EventID": 19, "EventType": "disabled vehicle", "Facility": "PA 8", "FromLocLatLong": "40.490000,-79.850000", "LaneStatus": "traffic disruption", "Description": "No timestamp"}
+        ]});
+        let planned = json!({"Values": [
+            {"EventID": 20, "EventType": "roadwork", "Facility": "PA 380", "FromLocLatLong": "40.481000,-79.841000", "LaneStatus": "lane restriction", "Description": "Old plan", "LastUpdate": "2019-08-27 14:31:55"},
+            {"EventID": 21, "EventType": "special event", "Facility": "PA 28", "FromLocLatLong": "40.500000,-79.900000", "LaneStatus": "Closed", "Description": "Old planned closure", "LastUpdate": "2019-08-27 14:31:55"}
+        ]});
+        let first = collect_traffic(CollectArgs {
+            lat: 40.475,
+            lon: -79.835,
+            label: None,
+            radius_mi: 80.0,
+            penndot: true,
+            ohgo: false,
+            penndot_events: Some(&Ok(live)),
+            penndot_planned: Some(&Ok(planned)),
+            penndot_winter: None,
+            penndot_cameras: None,
+            penndot_only: true,
+            ohgo_incidents: None,
+            ohgo_delays: None,
+            chart_events: None,
+            chart_closures: None,
+            iowa_events: None,
+            iowa_conditions: None,
+            open511: None,
+            compass: None,
+        });
+        assert!(event_by(&first.traffic.events, "penndot:16").is_none());
+        assert_eq!(event_by(&first.traffic.events, "penndot:17").unwrap().kind, "closure");
+        assert!(event_by(&first.traffic.events, "penndot:18").is_none());
+        assert!(event_by(&first.traffic.events, "penndot:19").unwrap().affects_travel);
+        assert!(event_by(&first.traffic.events, "penndot:20").is_none());
+        assert_eq!(event_by(&first.traffic.events, "penndot:21").unwrap().kind, "closure");
+
+        let next_live = json!({"Values": [
+            {"EventID": 19, "EventType": "disabled vehicle", "Facility": "PA 8", "FromLocLatLong": "40.490000,-79.850000", "LaneStatus": "traffic disruption", "Description": "No timestamp"}
+        ]});
+        let next = collect_traffic(CollectArgs {
+            lat: 40.475,
+            lon: -79.835,
+            label: None,
+            radius_mi: 80.0,
+            penndot: true,
+            ohgo: false,
+            penndot_events: Some(&Ok(next_live)),
+            penndot_planned: None,
+            penndot_winter: None,
+            penndot_cameras: None,
+            penndot_only: true,
+            ohgo_incidents: None,
+            ohgo_delays: None,
+            chart_events: None,
+            chart_closures: None,
+            iowa_events: None,
+            iowa_conditions: None,
+            open511: None,
+            compass: None,
+        });
+        assert!(event_by(&next.traffic.events, "penndot:17").is_none());
+        assert!(event_by(&next.traffic.events, "penndot:21").is_none());
+        assert!(event_by(&next.traffic.events, "penndot:19").is_some());
     }
 }

@@ -2,7 +2,8 @@
  * TomTom road speed for the traffic map.
  *
  * Each refresh makes one relative-flow request. The saved distance is covered
- * by at most four of those responses, fetched one per minute, not by a map
+ * by at most four of those responses, plus at most four closer tiles so local
+ * roads are in the picture. Those are fetched one per minute, not by a map
  * tile grid. Pan and zoom redraw the roads already in hand. The only stop is
  * 2400 calls in a rolling 24 hours. There is no overnight pause.
  *
@@ -16,8 +17,19 @@ export const FLOW_REFRESH_MS = 60 * 1000;
 export const FLOW_REUSE_MS = 55 * 1000;
 export const FLOW_MIN_ZOOM = 5;
 export const FLOW_MAX_ZOOM = 12;
+/**
+ * Zoom where the flow tile includes major-local and local roads.
+ * The wide tiles stay at whatever zoom covers the saved distance.
+ */
+export const FLOW_LOCAL_ZOOM = 12;
 /** One call per minute, so four covering responses stay under the daily cap. */
 export const FLOW_TILE_CAP = 4;
+/**
+ * Motorway through minor local road. The request asks for these classes
+ * instead of only the major roads a low zoom would otherwise draw.
+ * Parking and non-public roads stay out.
+ */
+export const FLOW_ROAD_TYPES = "[0,1,2,3,4,5,6,7]";
 
 export const FLOW_NEEDS_KEY = "TomTom traffic flow needs an API key.";
 export const FLOW_LIMIT_REACHED = "The daily free limit was reached.";
@@ -140,15 +152,52 @@ export function tilesCovering(lat, lon, radiusMi, zoom) {
 }
 
 /**
- * Most detailed zoom whose covering set is at most four tiles.
- * The caller requests one of those tiles per refresh.
+ * Up to four tiles around the saved place at the local-road zoom.
+ * The block expands toward the half of the center tile that holds the place.
+ */
+export function localFlowTiles(lat, lon, zoom = FLOW_LOCAL_ZOOM) {
+  const center = tileIndex(lat, lon, zoom);
+  const point = project(lat, lon, zoom);
+  const fracX = point.x / TILE - center.x;
+  const fracY = point.y / TILE - center.y;
+  const dx = fracX >= 0.5 ? 1 : -1;
+  const dy = fracY >= 0.5 ? 1 : -1;
+  const n = 2 ** zoom;
+  const tiles = [];
+  const seen = new Set();
+  for (const ox of [0, dx]) {
+    for (const oy of [0, dy]) {
+      let x = center.x + ox;
+      const y = center.y + oy;
+      if (y < 0 || y >= n) continue;
+      x = ((x % n) + n) % n;
+      const id = `${zoom}/${x}/${y}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      tiles.push({ z: zoom, x, y });
+    }
+  }
+  return tiles;
+}
+
+/**
+ * Most detailed zoom whose covering set is at most four tiles, then closer
+ * tiles so smaller local roads are in the response. One of those tiles is
+ * requested per refresh.
  */
 export function flowTilesFor(lat, lon, radiusMi) {
+  let wide = [];
   for (let z = FLOW_MAX_ZOOM; z >= FLOW_MIN_ZOOM; z -= 1) {
     const tiles = tilesCovering(lat, lon, radiusMi, z);
-    if (tiles.length > 0 && tiles.length <= FLOW_TILE_CAP) return tiles;
+    if (tiles.length > 0 && tiles.length <= FLOW_TILE_CAP) {
+      wide = tiles;
+      break;
+    }
   }
-  return tilesCovering(lat, lon, radiusMi, FLOW_MIN_ZOOM).slice(0, FLOW_TILE_CAP);
+  if (wide.length === 0) wide = tilesCovering(lat, lon, radiusMi, FLOW_MIN_ZOOM).slice(0, FLOW_TILE_CAP);
+  if (wide.some((tile) => tile.z >= FLOW_LOCAL_ZOOM)) return wide;
+  const seen = new Set(wide.map(flowTileId));
+  return [...wide, ...localFlowTiles(lat, lon).filter((tile) => !seen.has(flowTileId(tile)))];
 }
 
 export function flowTileId(tile) {
@@ -228,7 +277,7 @@ export function flowRequestUrl(tile, key) {
     `https://api.tomtom.com/traffic/map/4/tile/flow/relative/${tile.z}/${tile.x}/${tile.y}.pbf`,
   );
   url.searchParams.set("key", key);
-  return url.toString();
+  return `${url.toString()}&roadTypes=${FLOW_ROAD_TYPES}`;
 }
 
 export function flowSpeedColor(level, closed) {

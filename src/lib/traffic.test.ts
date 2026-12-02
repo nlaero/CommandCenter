@@ -19,6 +19,25 @@ import {
 } from "./traffic.ts";
 import type { TrafficCamera, TrafficEvent } from "../types.ts";
 
+function hoursAgoStamp(hours: number): string {
+  const when = new Date(Date.now() - hours * 60 * 60 * 1000);
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(when).map((part) => [part.type, part.value]));
+  const hour = parts.hour === "24" ? "00" : parts.hour;
+  return `${parts.year}-${parts.month}-${parts.day} ${hour}:${parts.minute}:${parts.second}`;
+}
+
+const recentPenndot = hoursAgoStamp(1);
+
 const pennHills = { lat: 40.475, lon: -79.835 };
 const pennBounds = regionBounds(pennHills.lat, pennHills.lon);
 const pennFeeds = feedsFor(pennBounds);
@@ -67,8 +86,44 @@ const penndot = collectTraffic({
             ToLocLatLong: "40.570501,-79.790632",
             LaneStatus: "lane restriction",
             Description: "Roadwork on HITE RD eastbound. There is a lane restriction.",
-            LastUpdate: "2019-08-27 14:31:55",
+            LastUpdate: recentPenndot,
             ActualDateTimeOpened: "",
+          },
+          {
+            EventID: 16,
+            EventType: "roadwork",
+            Facility: "PA 380",
+            FromLocLatLong: "40.480000,-79.840000",
+            LaneStatus: "lane restriction",
+            Description: "Roadwork last touched two days ago.",
+            LastUpdate: "2019-08-27 14:31:55",
+          },
+          {
+            EventID: 17,
+            EventType: "crash",
+            Facility: "I-376",
+            FromLocLatLong: "40.470000,-79.830000",
+            LaneStatus: "closed",
+            Description: "Closure that is still active.",
+            LastUpdate: "2019-08-27 14:31:55",
+          },
+          {
+            EventID: 18,
+            EventType: "crash",
+            Facility: "US 22",
+            FromLocLatLong: "40.460000,-79.820000",
+            LaneStatus: "lane restriction",
+            Description: "Crash the feed marked cleared.",
+            LastUpdate: recentPenndot,
+            EventStatus: "Cleared",
+          },
+          {
+            EventID: 19,
+            EventType: "disabled vehicle",
+            Facility: "PA 8",
+            FromLocLatLong: "40.490000,-79.850000",
+            LaneStatus: "traffic disruption",
+            Description: "Disruption with no timestamp.",
           },
           {
             EventID: 9,
@@ -124,6 +179,31 @@ const penndot = collectTraffic({
             Condition: "Wet with Freezing Conditions",
             FromLocLatLong: "40.430000,-79.900000",
             ToLocLatLong: "40.440000,-79.880000",
+          },
+        ],
+      },
+    },
+    penndotPlanned: {
+      json: {
+        Values: [
+          {
+            EventID: 20,
+            EventType: "roadwork",
+            Facility: "PA 380",
+            FromLocLatLong: "40.481000,-79.841000",
+            LaneStatus: "lane restriction",
+            Description: "Planned work from last year.",
+            CreateTime: "2019-08-01 08:00:00",
+            LastUpdate: "2019-08-27 14:31:55",
+          },
+          {
+            EventID: 21,
+            EventType: "special event",
+            Facility: "PA 28",
+            FromLocLatLong: "40.500000,-79.900000",
+            LaneStatus: "Closed",
+            Description: "Planned closure that is still listed.",
+            LastUpdate: "2019-08-27 14:31:55",
           },
         ],
       },
@@ -190,6 +270,12 @@ assert.equal(byId["penndot:581"]?.kind, "roadwork");
 assert.equal(byId["penndot:9"], undefined);
 assert.equal(byId["penndot:10"], undefined);
 assert.equal(byId["penndot:11"]?.affectsTravel, false);
+assert.equal(byId["penndot:16"], undefined);
+assert.equal(byId["penndot:17"]?.kind, "closure");
+assert.equal(byId["penndot:18"], undefined);
+assert.equal(byId["penndot:19"]?.affectsTravel, true);
+assert.equal(byId["penndot:20"], undefined);
+assert.equal(byId["penndot:21"]?.kind, "closure");
 assert.equal(byId["penndot-winter:2"]?.severity, "alert");
 assert.equal(byId["penndot-winter:2"]?.kind, "condition");
 assert.equal(byId["penndot-winter:3"]?.severity, "warn");
@@ -209,8 +295,38 @@ const alerts = trafficEventsToBoardAlerts({
   events: penndot.traffic.events,
 });
 assert.ok(alerts.some((alert) => alert.id === "src::penndot:581"));
+assert.ok(alerts.some((alert) => alert.id === "src::penndot:17"));
+assert.ok(alerts.some((alert) => alert.id === "src::penndot:21"));
 assert.ok(alerts.some((alert) => alert.id === "src::ohgo-delay:delay-1" && alert.severity === "alert"));
 assert.ok(!alerts.some((alert) => alert.id === "src::penndot:11"));
+assert.ok(!alerts.some((alert) => alert.id === "src::penndot:16"));
+assert.ok(!alerts.some((alert) => alert.id === "src::penndot:18"));
+assert.ok(!alerts.some((alert) => alert.id === "src::penndot:20"));
+
+const clearedNext = collectTraffic({
+  ...pennHills,
+  secrets: { penndotUser: "road", penndotPassword: "secret" },
+  bodies: {
+    penndotEvents: {
+      json: {
+        Values: [
+          {
+            EventID: 581,
+            EventType: "roadwork",
+            Facility: "HITE RD",
+            FromLocLatLong: "40.566278,-79.795637",
+            LaneStatus: "lane restriction",
+            Description: "Roadwork on HITE RD.",
+            LastUpdate: recentPenndot,
+          },
+        ],
+      },
+    },
+  },
+});
+assert.equal(clearedNext.traffic.events.find((event) => event.id === "penndot:17"), undefined);
+assert.equal(clearedNext.traffic.events.find((event) => event.id === "penndot:21"), undefined);
+assert.ok(clearedNext.traffic.events.some((event) => event.id === "penndot:581"));
 assert.ok(!alerts.some((alert) => alert.id === "src::ohgo-delay:delay-small"));
 
 const needsCreds = collectTraffic({ ...pennHills });
@@ -515,7 +631,7 @@ const liveShape = collectTraffic({
             toLocLatLong: "40.570501,-79.790632",
             laneStatus: "Lane Restriction",
             description: "Roadwork on HITE RD eastbound.",
-            lastUpdate: "2019-08-27 14:31:55",
+            lastUpdate: recentPenndot,
             actualDateTimeOpened: "",
           },
           {

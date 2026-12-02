@@ -763,11 +763,91 @@ function parsePenndot(body: unknown, lat: number, lon: number): ParseResult {
   return { events, routineOmitted, unreadable: false };
 }
 
+const PENNDOT_EVENT_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Live and planned rows older than a day leave the list.
+ * An active closure stays until the feed stops reporting it.
+ * A row with no usable time stays, rather than being hidden.
+ */
+function penndotCurrent(row: Record<string, unknown>, now = Date.now()): boolean {
+  let newest: number | null = null;
+  for (const name of ["LastUpdate", "DateTimeVerified", "CreateTime"]) {
+    const raw = text(pd(row, name));
+    if (!raw) continue;
+    const ms = parsePenndotTime(raw);
+    if (ms == null) continue;
+    if (newest == null || ms > newest) newest = ms;
+  }
+  if (newest == null) return true;
+  if (newest > now) return true;
+  return now - newest <= PENNDOT_EVENT_MS;
+}
+
+function penndotActiveClosure(lane: string, kindName: string): boolean {
+  return lane === "closed" || lane === "ramp closure" || lane === "no entry access" || kindName === "bridge outage";
+}
+
+/** The feed marks a cleared alert or incident. A closed road is not this. */
+function penndotCleared(row: Record<string, unknown>, lane: string, kindName: string): boolean {
+  if (text(pd(row, "ActualDateTimeOpened")) || lane === "open" || kindName === "incident cleared") return true;
+  const status = ["EventStatus", "Status", "EventState"]
+    .map((name) => text(pd(row, name)))
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return /cleared|cancel|expired|resolved|inactive/.test(status);
+}
+
+/** Pennsylvania civil time when the feed omits a zone. */
+function parsePenndotTime(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(trimmed);
+  if (!match) {
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  const utcGuess = Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6] ?? 0),
+  );
+  const corrected = utcGuess - timeZoneOffsetMinutes("America/New_York", utcGuess) * 60_000;
+  return utcGuess - timeZoneOffsetMinutes("America/New_York", corrected) * 60_000;
+}
+
+function timeZoneOffsetMinutes(timeZone: string, utcMs: number): number {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(utcMs)).map((part) => [part.type, part.value]));
+  let hour = Number(parts.hour);
+  let day = Number(parts.day);
+  if (hour === 24) hour = 0;
+  const asUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1, day, hour, Number(parts.minute), Number(parts.second));
+  return Math.round((asUtc - utcMs) / 60_000);
+}
+
 function penndotEvent(row: Record<string, unknown>, lat: number, lon: number): TrafficEvent | null {
-  const reopened = text(pd(row, "ActualDateTimeOpened"));
   const lane = (text(pd(row, "LaneStatus")) ?? "").toLowerCase();
   const kindName = (text(pd(row, "EventType")) ?? "").toLowerCase();
-  if (reopened || lane === "open" || kindName === "incident cleared") return null;
+  if (penndotCleared(row, lane, kindName)) return null;
+  if (!penndotActiveClosure(lane, kindName) && !penndotCurrent(row)) return null;
   const from = latLonPair(pd(row, "FromLocLatLong"));
   const to = latLonPair(pd(row, "ToLocLatLong"));
   const point = inCircle(lat, lon, [latLonPair(pd(row, "IncidentLocLatLong")), from, to, midpoint(from, to)]);
