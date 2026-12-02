@@ -2,7 +2,14 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { useAlerts } from "../lib/alerts";
 import { trafficEventsToBoardAlerts } from "../lib/boardAlerts";
 import { fetchSourcePayload } from "../lib/api";
-import { project, unproject, zoomToFit } from "../lib/traffic";
+import {
+  arrivingCameraAlert,
+  project,
+  TRAFFIC_STILL_REFRESH_MS,
+  unproject,
+  zoomToFit,
+  type CameraAlertWatch,
+} from "../lib/traffic";
 import type { SourceConfig, SourcePayload, TrafficBounds, TrafficCamera, TrafficEvent, TrafficKind } from "../types";
 import { TrafficStill } from "./TrafficStill";
 
@@ -77,6 +84,8 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
   const [listMode, setListMode] = useState<"roads" | "cameras">("roads");
   const [openCameraId, setOpenCameraId] = useState<string | null>(null);
   const [pictureStamp, setPictureStamp] = useState(() => Date.now());
+  const alertWatch = useRef<CameraAlertWatch>({ primed: false, seen: new Set() });
+  const listRef = useRef<HTMLDivElement>(null);
   const { publishSourceAlerts, clearSourceAlerts } = useAlerts();
 
   const traffic = payload?.traffic;
@@ -90,13 +99,28 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
     setCamera(null);
     setSelectedId(null);
     setOpenCameraId(null);
+    alertWatch.current = { primed: false, seen: new Set() };
   }, [placeKey]);
 
   useEffect(() => {
     if (!openCameraId) return;
-    const timer = window.setInterval(() => setPictureStamp(Date.now()), 60_000);
+    const timer = window.setInterval(() => setPictureStamp(Date.now()), TRAFFIC_STILL_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [openCameraId]);
+
+  useEffect(() => {
+    if (!showCameras || !traffic) return;
+    const hit = arrivingCameraAlert(alertWatch.current, traffic.events, traffic.cameras);
+    if (!hit) return;
+    setListMode("roads");
+    setSelectedId(hit.event.id);
+    setOpenCameraId(hit.camera.id);
+  }, [showCameras, traffic]);
+
+  useEffect(() => {
+    if (!selectedId || listMode !== "roads") return;
+    listRef.current?.querySelector(".is-active")?.scrollIntoView({ block: "nearest" });
+  }, [selectedId, listMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -162,7 +186,12 @@ export function TrafficPanel({ sourceId, source, configRevision = 0 }: Props) {
       {error ? <div className="alert error">{error}</div> : null}
 
       <div className="traffic-layout">
-        <div className="incident-feed" role="list" aria-label={listMode === "cameras" ? "PennDOT cameras" : "Road incidents and conditions"}>
+        <div
+          ref={listRef}
+          className="incident-feed"
+          role="list"
+          aria-label={listMode === "cameras" ? "PennDOT cameras" : "Road incidents and conditions"}
+        >
           {showCameras ? (
             <div className="traffic-switch" role="group" aria-label="Traffic list">
               <button
@@ -541,7 +570,8 @@ function CameraFrame({
       {view && !broken ? (
         <TrafficStill
           key={view.id}
-          src={`${view.imageUrl}?t=${Math.floor(stamp / 60_000)}`}
+          imageUrl={view.imageUrl}
+          stamp={stamp}
           onError={() => setBroken(true)}
         />
       ) : (
