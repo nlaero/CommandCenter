@@ -114,6 +114,8 @@ Command Center will not save the source until that lookup returns a real place. 
 
 One source, centered on the same confirmed place as weather. Distance defaults to 80 miles and can be set from 5 to 200. The map frames that circle, and monitoring uses the same distance. Selecting a row highlights it. The Region control puts the map back on that circle. Pennsylvania events from PennDOT's event feed are listed with the roads. A Cameras list and the camera marks on the map open public 511PA stills inside the same distance. Those stills do not use the event-feed account.
 
+Road speed is a separate layer. Each refresh makes one TomTom relative-flow request for the saved distance, not a map-tile grid and not a new request when the map is panned or zoomed. The distance is covered by at most four of those responses, one per minute, and the panel draws the roads. It refreshes every 60 seconds. A rolling 24 hours stops at 2400 requests, under TomTom's 2500 free-tier calls, with no overnight off switch. After that stop the last roads stay on the map and the panel says the daily free limit was reached. The desktop app reads the key from the OS keyring entry `tomtom.key`. The Pi web board reads `CC_TOMTOM_KEY`. Neither value is committed. Without the key, incidents and cameras still load and the flow layer says it needs the key. PennDOT events uses the same key and the same map.
+
 A row that can change travel time (a closure, crash, lane restriction, meaningful delay, or an icy, snow-covered, or impassable road) also shows in the alerts pane while the window is on the board. Clear and wet road reports stay off the list. The map still draws when a feed is missing.
 
 | Region | Feed | Auth |
@@ -127,7 +129,7 @@ A row that can change travel time (a closure, crash, lane restriction, meaningfu
 
 The app asks a feed only when that circle meets the feed's coverage. A place with no free feed still shows the map, and the note says so. Credentials stay in the OS keyring. The basemap is Esri Dark Gray. Ohio's OHGO key is not on this source right now.
 
-**In the app:** Settings → Panels → Traffic / road conditions. Confirm a place the same way as weather. Set the distance. Save the PennDOT username and password only if this region reaches Pennsylvania and you want live incidents, construction, and road closures. On the Pi web board, Traffic uses the server account when `CC_PENNDOT_USERNAME` and `CC_PENNDOT_PASSWORD` are set, and the form does not ask for them. Add panel. Open a camera from the Cameras list or from a mark on the map.
+**In the app:** Settings → Panels → Traffic / road conditions. Confirm a place the same way as weather. Set the distance. Save the PennDOT username and password only if this region reaches Pennsylvania and you want live incidents, construction, and road closures. The TomTom API key is optional and starts empty. On the Pi web board, Traffic uses the server account when `CC_PENNDOT_USERNAME` and `CC_PENNDOT_PASSWORD` are set, and the form does not ask for them. The TomTom field stays off that form; set `CC_TOMTOM_KEY` on the server if you want road speed. Add panel. Open a camera from the Cameras list or from a mark on the map.
 
 ## PennDOT events
 
@@ -473,6 +475,8 @@ node --experimental-strip-types src/lib/news.test.ts
 node --experimental-strip-types src/lib/safety.test.ts
 node --experimental-strip-types src/lib/spaceWeather.test.ts
 node --experimental-strip-types src/lib/traffic.test.ts
+node --experimental-strip-types src/lib/tomtomFlow.test.ts
+node deploy/pi-web/tomtom-flow.test.mjs
 node --experimental-strip-types src/lib/penndotCameras.test.ts
 node --experimental-strip-types src/lib/feedCaptions.test.ts
 node --experimental-strip-types src/lib/localAudio.test.ts

@@ -189,6 +189,20 @@ pub fn store_secrets(args: StoreSecretsArgs) -> Result<(), CommandError> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficFlowArgs {
+    pub lat: f64,
+    pub lon: f64,
+    pub radius_mi: f64,
+}
+
+/// One TomTom flow request for the panel distance. The key is read from the keyring.
+#[tauri::command]
+pub fn traffic_flow(args: TrafficFlowArgs) -> sources::tomtom::FlowResponse {
+    sources::tomtom::fetch_flow(args.lat, args.lon, args.radius_mi)
+}
+
 #[tauri::command]
 pub fn fetch_source_payload(args: FetchSourceArgs) -> Result<SourcePayload, CommandError> {
     let loaded = config::load_or_create()?;

@@ -11,6 +11,7 @@
  *   CC_WEB_DATA_DIR      board JSON dir (default: ./data next to this file)
  *   CC_PENNDOT_USERNAME  PennDOT event-feed username (optional; value stays out of git)
  *   CC_PENNDOT_PASSWORD  PennDOT event-feed password (optional; value stays out of git)
+ *   CC_TOMTOM_KEY        TomTom traffic-flow key (optional; value stays out of git)
  */
 import http from "node:http";
 import fs from "node:fs";
@@ -19,6 +20,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { penndotAccountConfigured, penndotEventUrl } from "./penndot-proxy.mjs";
+import { loadTrafficFlow } from "./tomtom-flow-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(process.env.CC_WEB_ROOT || path.join(__dirname, "../../dist"));
@@ -440,6 +442,17 @@ async function handler(req, res) {
     }
     if (url.startsWith("/api/penndot")) {
       json(res, 200, { configured: penndotAccountConfigured() });
+      return;
+    }
+    if (url.startsWith("/api/traffic-flow")) {
+      const parsed = new URL(url, "http://127.0.0.1");
+      const flow = await loadTrafficFlow({
+        lat: parsed.searchParams.get("lat"),
+        lon: parsed.searchParams.get("lon"),
+        radiusMi: parsed.searchParams.get("radiusMi"),
+        dataDir: DATA_DIR,
+      });
+      json(res, flow.statusCode, flow.body);
       return;
     }
     if (url.startsWith("/proxy/media")) {
